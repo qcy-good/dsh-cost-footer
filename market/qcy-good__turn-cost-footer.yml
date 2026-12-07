@@ -1,12 +1,6 @@
-# 提交给 awesome-dsh-plugin 的条目，PR 时放到仓库的：
-#   data/plugins/qcy-good__turn-cost-footer.yml
-# 文件名必须严格等于 URL 的 slug（owner__repo.yml）。
-
 url: https://github.com/qcy-good/turn-cost-footer
 name: qcy-good/turn-cost-footer
 category: usage
 description:
-  en: 'Adds the real cost of each assistant turn, plus the running total for today, to the completed-turn footer of DeepSeek Harness. Amounts are folded from the session log with a local CNY price table: no billing API, no network call, and no extra tokens.'
-  zh: '在 DeepSeek Harness 每条助手回复的页脚、时间之后显示本轮真实花费与今日累计：按会话日志里的用量和本地人民币价目表折算，不调计费接口、不联网、也不额外消耗 token。'
-# 可选：仓库内截图由 screenshots.json 声明，这里不用写。
-# 可选：发布 npm 后也不要手写 npm: 字段（会自动采集，手写会被校验拒绝）。
+  en: "Shows this turn's cost after the timestamp in DeepSeek Harness's completed-turn footer, plus today's running total. For DeepSeek models the amount is folded from the session log's usage with a local price table; when the session runs through WorkBuddy it shows the credits the upstream charged instead. It makes no outbound network request and never adds tokens to a request."
+  zh: "在 DeepSeek Harness 每条助手回复的页脚、时间之后显示这一轮的花费与今日累计：DeepSeek 模型按会话日志里的用量配本地价目表折算成人民币；会话接入 WorkBuddy 时改显示上游实际扣除的积分。不访问外网，也不会给请求增加 token。"
