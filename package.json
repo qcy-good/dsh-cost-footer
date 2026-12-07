@@ -1,8 +1,8 @@
 {
   "name": "turn-cost-footer",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
-  "description": "Shows each assistant turn's real CNY cost and the running total for today in the completed-turn footer of DeepSeek Harness.",
+  "description": "Shows each assistant turn's real cost in the completed-turn footer of DeepSeek Harness: CNY from true token usage, or WorkBuddy credits when a WorkBuddy provider is used.",
   "keywords": ["dsh", "dsh-plugin", "deepseek-harness", "cost", "usage", "token"],
   "license": "MIT",
   "author": "qcy-good",

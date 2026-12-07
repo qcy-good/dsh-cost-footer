@@ -45,17 +45,36 @@ window.__ModuleLoader__.load({
     }
 
     function chipText(record) {
-      let text = '· ' + (isZh() ? '本轮' : 'this turn') + ' ' + money(record.amount, record.currency);
+      const zh = isZh();
+      // WorkBuddy 轮次：积分是上游按实际扣费给的数，倍率已在其中，本地不做任何换算。
+      // 用 ≈ 是因为 turnCredits 只统计经过本机 Host 的流，与余额快照可能不一致。
+      if (record.credits && record.credits.available) {
+        let text = '· ' + (zh ? '本轮' : 'this turn');
+        text += ' ' + (Number.isFinite(record.credits.turn) ? '≈' : '') + credits(record.credits.turn);
+        if (Number.isFinite(record.credits.session)) {
+          text += ' · ' + (zh ? '本次会话' : 'session') + ' ' + credits(record.credits.session);
+        }
+        return text;
+      }
+      let text = '· ' + (zh ? '本轮' : 'this turn') + ' ' + money(record.amount, record.currency);
       // 今日累计接在同一行，尾随时钟之后。
       if (Number.isFinite(record.todayUsage)) {
-        text += ' · ' + (isZh() ? '今日' : 'today') + ' ' + money(record.todayUsage, record.currency);
+        text += ' · ' + (zh ? '今日' : 'today') + ' ' + money(record.todayUsage, record.currency);
       }
       return text;
+    }
+
+    function credits(value) {
+      const n = Number(value);
+      if (!Number.isFinite(n)) return '—';
+      const digits = n >= 100 ? 0 : n >= 10 ? 1 : 2;
+      return n.toFixed(digits) + ' ' + (isZh() ? '积分' : 'cr');
     }
 
     function chipTitle(record) {
       const parts = [];
       if (record.model) parts.push(String(record.model));
+      if (record.provider) parts.push(String(record.provider));
       if (Number.isFinite(record.tokens)) parts.push(record.tokens.toLocaleString() + ' tok');
       return parts.join(' · ');
     }
@@ -104,7 +123,10 @@ window.__ModuleLoader__.load({
           chip.isConnected &&
           info.lastElementChild === chip &&
           chip.getAttribute('data-turn') === String(current.turn) &&
-          chip.textContent === chipText(current),
+          chip.textContent === chipText(current) &&
+          (current.credits && current.credits.available
+            ? chip.hasAttribute('data-credits')
+            : !chip.hasAttribute('data-credits')),
       );
     }
 
@@ -125,6 +147,8 @@ window.__ModuleLoader__.load({
         chip.style.whiteSpace = 'nowrap';
       }
       chip.setAttribute('data-turn', String(current.turn));
+      if (current.credits && current.credits.available) chip.setAttribute('data-credits', '1');
+      else chip.removeAttribute('data-credits');
       if (chip.textContent !== text) chip.textContent = text;
       const title = chipTitle(current);
       if (chip.title !== title) chip.title = title;
@@ -175,8 +199,16 @@ window.__ModuleLoader__.load({
           if (!enabled) removeChips();
         }
         const seqChanged = typeof data.seq === 'number' && data.seq !== seenSeq;
-        // 今日累计会被子代理轮次推高而 seq 不变，所以签名里带上金额。
-        const signature = [data.seq, data.amount, data.todayUsage].join('|');
+        // 今日累计会被子代理轮次推高而 seq 不变；积分累计在轮次内一直涨，所以签名里都带上。
+        const creditsData = data.credits && typeof data.credits === 'object' ? data.credits : null;
+        const signature = [
+          data.seq,
+          data.amount,
+          data.todayUsage,
+          creditsData ? creditsData.available : '',
+          creditsData ? creditsData.turn : '',
+          creditsData ? creditsData.session : '',
+        ].join('|');
         if (seqChanged || signature !== seenSignature) {
           seenSignature = signature;
           if (typeof data.seq === 'number') seenSeq = data.seq;
@@ -186,7 +218,10 @@ window.__ModuleLoader__.load({
                 amount: data.amount,
                 currency: data.currency,
                 tokens: data.tokens,
+                model: data.model,
+                provider: data.provider,
                 todayUsage: data.todayUsage,
+                credits: creditsData,
               }
             : null;
           if (!current) {
