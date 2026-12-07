@@ -6,4 +6,6 @@ Thumbs.db
 # 交接产物：快照与交接文档只留在本机，不进 GitHub 仓库
 备份/
 交接文档.md
-probes/*.txt
+
+# 排障用的临时脚本，不进仓库
+probes/

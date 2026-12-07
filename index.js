@@ -23,6 +23,15 @@ const ROUTE_PATH = '/turn-cost-footer/turn.json';
 const WORKBUDDY_USAGE_PATH = '/plugins/dsh-connect-workbuddy/usage';
 const WORKBUDDY_REGION = 'cn';
 const CREDITS_POLL_MS = 1000;
+/** 落盘「今日积分」的间隔：只为重启后第一拍没有上游读数时能顶上，不需要每秒写盘。 */
+const CREDITS_PERSIST_MS = 30000;
+/**
+ * 每个 session 保留多少轮的结算记录、总共保留多少个 session。
+ * 客户端会给可见会话里的**每一行**页脚都要一份自己的记录，所以不能只留最后一轮；
+ * 只留内存即可：重启后老轮次没有记录，那一行就不显示角标（宁可留白也不编数）。
+ */
+const HISTORY_TURNS = 200;
+const HISTORY_SESSIONS = 40;
 const JSON_HEADERS = {
   'Content-Type': 'application/json; charset=utf-8',
   'Access-Control-Allow-Origin': '*',
@@ -152,6 +161,7 @@ function loadState() {
           model: str(raw.last.model, null),
           provider: str(raw.last.provider, null),
           ts: num(raw.last.ts, null),
+          creditsTurn: num(raw.last.creditsTurn, null),
         };
       }
       state.todayDay = str(raw.todayDay, '');
@@ -159,8 +169,12 @@ function loadState() {
       if (raw.credits && typeof raw.credits === 'object') {
         state.credits = {
           turn: num(raw.credits.turn, null),
-          session: num(raw.credits.session, null),
+          // 诊断用：最近一次读到的上游累计（进程级，重启归零）。
+          total: num(raw.credits.total, null),
           baseline: num(raw.credits.baseline, null),
+          day: str(raw.credits.day, ''),
+          todayStart: num(raw.credits.todayStart, null),
+          today: num(raw.credits.today, null),
         };
       }
     }
@@ -184,8 +198,6 @@ export function apply(ctx, rawConfig) {
   const state = loadState();
   /** sessionId -> in-progress Turn aggregate */
   const aggs = new Map();
-  /** sessionId -> last completed Turn (per session, so a background session cannot hijack another) */
-  const lastBySession = new Map();
   /** Subagent sessions: their Turns are real spend but must never drive the visible footer. */
   const subagentSessions = new Set();
   /**
@@ -199,22 +211,17 @@ export function apply(ctx, rawConfig) {
     baseline: state.credits && Number.isFinite(state.credits.baseline) ? state.credits.baseline : null,
     turn: state.credits ? state.credits.turn : null,
     last: null,
+    // 「今日积分」的当日基线：北京时间自然日内第一次读到的上游累计，落盘保留。
+    day: state.credits ? state.credits.day : '',
+    todayStart: state.credits && Number.isFinite(state.credits.todayStart) ? state.credits.todayStart : null,
     error: '',
     origin: '',
   };
-  /**
-   * 上一轮是否由 WorkBuddy 结算。on-disk 记录里 provider 可能在插件中途挂载时还没写，
-   * 用这个标志兜底，避免挂载后的第一轮还按人民币显示。
-   */
-  let lastTurnWasWorkBuddy = false;
+  /** 上次把积分状态写盘的时间，用来限制定时落盘的频率。 */
+  let lastCreditsPersist = 0;
   const log = (...args) => {
     if (cfg.debug) console.log('[turn-cost-footer]', ...args);
   };
-  /**
-   * 磁盘上的旧记录（0.1.0 写入）没有 provider 字段。重启后要等下一轮结束才补上，
-   * 所以用内存里最近一次看到的 provider 兜底；其他情况一律以记录为准。
-   */
-  let lastSeenProvider = null;
 
   function isWorkBuddy(provider) {
     return /workbuddy/i.test(String(provider || ''));
@@ -240,6 +247,14 @@ export function apply(ctx, rawConfig) {
         credits.total = tc.total;
         credits.last = num(tc.last, null);
         credits.error = '';
+        // 每次读到新累计都维护「今日」基线；跨日或上游回落时立刻落盘。
+        if (rollCreditsDay()) {
+          persistCredits();
+          log('credits day baseline', credits.day, credits.todayStart);
+        } else if (Date.now() - lastCreditsPersist >= CREDITS_PERSIST_MS) {
+          // 定时刷新落盘的「今日」：Host 重启后第一拍还没读到上游时先顶上这个数。
+          persistCredits();
+        }
       } else {
         // 未登录 / 没有 turnCredits：静默退回人民币模式，不报错。
         credits.available = false;
@@ -251,8 +266,11 @@ export function apply(ctx, rawConfig) {
     }
   }
 
-  /** turn/end 时先补读一次再定格，避免每秒轮询的相位差漏掉最后一小步。 */
-  async function freezeCredits() {
+  /**
+   * turn/end 时先补读一次再定格，避免每秒轮询的相位差漏掉最后一小步。
+   * 差值写回**这一轮自己的记录**（而不是一个全局数），否则不同 provider 的行会共用同一个数。
+   */
+  async function freezeCredits(record) {
     await pollCredits();
     if (!credits.available || !Number.isFinite(credits.total)) return;
     if (Number.isFinite(credits.baseline)) {
@@ -260,8 +278,14 @@ export function apply(ctx, rawConfig) {
       credits.turn = delta >= 0 ? delta : null;
     }
     credits.baseline = credits.total;
-    state.credits = { turn: credits.turn, session: credits.total, baseline: credits.baseline };
-    saveState(state);
+    if (record && isWorkBuddy(record.provider)) {
+      record.creditsTurn = credits.turn;
+      // 主会话的最后一轮要能立刻在页脚上看到正确数，不用等下一轮覆盖。
+      if (state.last && state.last.sessionId === record.sessionId && state.last.turn === record.turn) {
+        state.last.creditsTurn = record.creditsTurn;
+      }
+    }
+    persistCredits();
     log('credits frozen', credits.turn, credits.total);
   }
 
@@ -277,9 +301,55 @@ export function apply(ctx, rawConfig) {
     if (!credits.available || !Number.isFinite(credits.total)) return;
     credits.baseline = credits.total;
     // 立刻落盘：中途重挂载/重启时不会把这一轮已经花掉的积分算到下一轮头上。
-    state.credits = { turn: credits.turn, session: credits.total, baseline: credits.baseline };
-    saveState(state);
+    persistCredits();
     log('credits baseline', credits.baseline);
+  }
+
+  /** 把积分相关的内存状态写回 state 并落盘（今日基线由 rollCreditsDay 维护）。 */
+  function persistCredits() {
+    lastCreditsPersist = Date.now();
+    state.credits = {
+      turn: credits.turn,
+      total: credits.total,
+      baseline: credits.baseline,
+      day: credits.day,
+      todayStart: credits.todayStart,
+      today: creditsToday(),
+    };
+    saveState(state);
+  }
+
+  /**
+   * 「今日积分」= 当前上游累计 − 北京时间当日第一次读到的累计。
+   * 与人民币的「今日」同口径（自然日、跨重启保留、含子代理）。
+   * 上游累计回落（重启或换账号）说明基数变了，重置当日基线，否则会算出负数。
+   */
+  function rollCreditsDay() {
+    if (!credits.available || !Number.isFinite(credits.total)) return false;
+    const day = beijingParts(Date.now()).day;
+    const stale =
+      credits.day !== day ||
+      !Number.isFinite(credits.todayStart) ||
+      credits.total < credits.todayStart;
+    if (!stale) return false;
+    credits.day = day;
+    credits.todayStart = credits.total;
+    return true;
+  }
+
+  function creditsToday() {
+    // 用「最后一次读到的」累计就行：轮询偶发失败时 available 会翻成 false，但 total
+    // 还留着上一次的真实读数，不该因为一次抖动就把「今日」抹掉。
+    if (Number.isFinite(credits.total) && Number.isFinite(credits.todayStart)) {
+      const value = credits.total - credits.todayStart;
+      return value >= 0 ? value : null;
+    }
+    // Host 刚重启、还没读到第一笔：退回上次落盘的今日值（与今天的自然日相符时）。
+    const saved = state.credits;
+    if (saved && saved.day === beijingParts(Date.now()).day && Number.isFinite(saved.today)) {
+      return saved.today;
+    }
+    return null;
   }
 
   function addToday(amount, ts) {
@@ -289,6 +359,41 @@ export function apply(ctx, rawConfig) {
       state.todayAmount = 0;
     }
     state.todayAmount += amount;
+  }
+
+  /**
+   * 按 session 保存每一轮的结算记录：sessionId -> Map<turn, record>。
+   * 客户端给可见会话里的每一行页脚都要「这一行自己的」记录，所以必须留历史而不只是最后一轮。
+   * 只留内存：重启后老轮次查不到，那一行就留白（宁可留白也不把别的一轮贴上去）。
+   */
+  const history = new Map();
+
+  function rememberRecord(record) {
+    let turns = history.get(record.sessionId);
+    if (!turns) {
+      turns = new Map();
+      history.set(record.sessionId, turns);
+    }
+    turns.set(record.turn, record);
+    if (turns.size > HISTORY_TURNS) turns.delete(turns.keys().next().value);
+    // 淘汰最久没更新的 session，防止长跑进程无限增长。
+    while (history.size > HISTORY_SESSIONS) {
+      const oldest = history.keys().next().value;
+      if (oldest === undefined) break;
+      history.delete(oldest);
+    }
+  }
+
+  function recordFor(sessionId, turn) {
+    if (!sessionId || turn === null) return null;
+    const turns = history.get(sessionId);
+    const hit = turns ? turns.get(turn) : null;
+    if (hit) return hit;
+    // 重启后内存历史为空，但磁盘上的最后一轮还在：只有 session 和 turn 都对得上才算数。
+    // 不做「退回该会话最后一轮」的兜底——那会把别的一轮的数字贴到这一行上。
+    const last = state.last;
+    if (last && last.sessionId === sessionId && last.turn === turn) return last;
+    return null;
   }
 
   function finalizeTurn(sessionId, reason, subagent) {
@@ -304,12 +409,13 @@ export function apply(ctx, rawConfig) {
       provider: agg.provider,
       ts: agg.ts,
       reason: (reason && reason.kind) || null,
+      // 积分「本轮」只在主会话定格时才有值；子代理并入所属主轮，所以这里留空。
+      creditsTurn: null,
     };
-    lastBySession.set(sessionId, record);
+    rememberRecord(record);
     addToday(record.amount, record.ts);
-    lastTurnWasWorkBuddy = isWorkBuddy(record.provider);
     // 子代理的消耗记在同一个上游累加器里，所以不单独定格——它会并入所属主轮的差值。
-    if (!subagent) void freezeCredits();
+    if (!subagent) void freezeCredits(record);
     if (subagent) {
       // Real spend for the day total, but never the footer of the conversation on screen.
       saveState(state);
@@ -353,7 +459,6 @@ export function apply(ctx, rawConfig) {
       agg.ts = ts;
       if (model) agg.model = model;
       if (provider) agg.provider = provider;
-      if (provider) lastSeenProvider = provider;
       return;
     }
     if (type === 'turn/end') {
@@ -369,44 +474,63 @@ export function apply(ctx, rawConfig) {
 
   function payloadFor(req) {
     let sessionId = '';
+    let turn = null;
     try {
       const url = new URL(req.url || '/', 'http://127.0.0.1');
       sessionId = url.searchParams.get('session') || '';
+      const rawTurn = url.searchParams.get('turn');
+      if (rawTurn !== null && rawTurn !== '') {
+        const parsed = Number(rawTurn);
+        if (Number.isSafeInteger(parsed)) turn = parsed;
+      }
     } catch {
       sessionId = '';
+      turn = null;
     }
-    const record = (sessionId && lastBySession.get(sessionId)) || state.last;
+    // 只按「这一行自己的」记录回答：指定了 session/turn 却查不到时如实返回空，
+    // 绝不退回全局最后一轮——那正是把别的会话、别的模型的数字贴到这一行的原因。
+    const scoped = sessionId !== '' || turn !== null;
+    const record = scoped ? recordFor(sessionId, turn) : state.last;
     const today =
       state.todayDay === beijingParts(Date.now()).day ? state.todayAmount : 0;
-    const provider = (record && record.provider) || lastSeenProvider || null;
+    const provider = record ? record.provider : null;
     // 只有 WorkBuddy 的轮次才用积分显示；其他 provider 仍按本地价格表算人民币。
-    // provider 为 null 时（磁盘旧记录、插件中途挂载）用上一轮的结算标志兜底。
-    const useCredits =
-      (provider ? isWorkBuddy(provider) : lastTurnWasWorkBuddy) && credits.available;
+    // 没有 provider 的记录（0.1.0 写入的旧磁盘记录）一律按人民币，不猜。
+    // 这里只看 provider，不看 credits.available：否则一次积分轮询抖动就会把
+    // 已经结算好的 WorkBuddy 行临时改回人民币，看起来像数据错乱。
+    const useCredits = Boolean(record) && isWorkBuddy(provider);
+    const creditsTurn = record && Number.isFinite(record.creditsTurn) ? record.creditsTurn : null;
     return {
       ok: true,
       seq: state.seq,
       enabled: cfg.enabled,
       showToday: cfg.showToday,
       currency: cfg.currency,
+      scoped,
       turn: record ? record.turn : null,
       amount: record ? record.amount : null,
       tokens: record ? record.tokens : null,
       model: record ? record.model : null,
       provider,
       ts: record ? record.ts : null,
+      reason: record ? record.reason : null,
       todayUsage: cfg.showToday ? today : null,
       credits: {
         available: useCredits,
-        // 本轮 = 两次 turn/end 之间的累计差；未登录/首轮无基线时为 null。
-        turn: useCredits && Number.isFinite(credits.turn) ? credits.turn : null,
-        // 「本次会话」= 本机 Host 进程内上游累计，重启即归零。
-        session: useCredits && Number.isFinite(credits.total) ? credits.total : null,
+        // 本轮 = turn/start 基线到 turn/end 累计的差，只属于这一行自己的记录。
+        turn: useCredits ? creditsTurn : null,
+        // 今日 = 当前上游累计 − 北京时间当日首次读数；与人民币「今日」同口径。
+        // 这是全局口径，与该行是不是 WorkBuddy 轮次无关：否则普通轮次一问就把今日抹成 null。
+        // 不在这里看 credits.available——读空的兜底在 creditsToday() 里做。
+        today: cfg.showToday ? creditsToday() : null,
         last: useCredits && Number.isFinite(credits.last) ? credits.last : null,
         error: credits.error,
-        // 只为诊断：本机是否有 WorkBuddy 的积分读数（与本轮 provider 无关）。
+        // 只为诊断：上游累计（进程级、重启归零），与本轮 provider 无关。
         detected: credits.available,
+        total: credits.total,
         baseline: credits.baseline,
+        todayStart: credits.todayStart,
+        day: credits.day,
         origin: credits.origin,
       },
       // Diagnostics: tells whether the patch row's `config:` block reached `apply`.
@@ -455,7 +579,6 @@ export function apply(ctx, rawConfig) {
     inner.on('session/disposed', (session) => {
       if (session && session.id) {
         aggs.delete(session.id);
-        lastBySession.delete(session.id);
         subagentSessions.delete(session.id);
       }
     });

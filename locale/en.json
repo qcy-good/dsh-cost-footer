@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Turn cost footer",
-    "description": "Shows this turn's cost in CNY, plus today's running total, after the clock in each completed assistant footer; with WorkBuddy it shows this turn's credits and the running total for this launch."
+    "description": "Shows this turn's cost in CNY, plus today's running total, after the clock in each completed assistant footer; with WorkBuddy it shows this turn's credits and today's credits instead."
   }
 }

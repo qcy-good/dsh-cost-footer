@@ -3,13 +3,17 @@
 在每条助手回复的页脚末尾、时间之后，追加**本轮真实消耗**与累计：
 
 ```
-用量 3.7M tok 20:26 · 本轮 ¥0.12 · 今日 ¥3.41          ← 按 token 单价折算（默认）
-用量 3.7M tok 20:26 · 本轮 ≈1.85 积分 · 本次会话 145.88 积分   ← 接入 WorkBuddy 时
+用量 3.7M tok 20:26 · 本轮 ¥0.12 · 今日 ¥3.41 (deepseek-flash)     ← 按 token 单价折算（默认）
+用量 3.7M tok 20:26 · 本轮 1.85 积分 · 今日 145.88 积分 (minimax-m4) ← 接入 WorkBuddy 时
 ```
 
 字号跟随页脚时间，与「20:26」等大，不额外抢眼。
 
 ![页脚效果](assets/footer.png)
+
+每一行只显示**它自己那一轮**的数字：会话 id 和轮次号从 DOM 上读
+（`[data-conversation-session]` / `[data-turn-tail]`），再向 Host 要这一行自己的记录。
+查不到就留白，绝不把「全局最后一轮」贴到所有行上。
 
 独立插件：不读取、不修改、也不依赖 `dsh-whale-widget`；成本表、存储、路由都是自己的，
 所以鲸鱼插件被禁用、升级甚至卸载都不会影响它。
@@ -32,7 +36,7 @@ dsh plugin --profile web add github:qcy-good/turn-cost-footer
 
 | 提供方 | 页脚显示 | 依据 |
 | --- | --- | --- |
-| WorkBuddy（`workbuddy` / `workbuddy-global`） | `本轮 ≈N 积分 · 本次会话 M 积分` | 上游 SSE 里的 `credit` 字段 |
+| WorkBuddy（`workbuddy` / `workbuddy-global`） | `本轮 N 积分 · 今日 M 积分` | 上游 SSE 里的 `credit` 字段 |
 | 其他（DeepSeek 账号等） | `本轮 ¥x · 今日 ¥y` | 本地价格表 × 真实 token 用量 |
 
 ### WorkBuddy 积分是怎么拿到的
@@ -51,9 +55,13 @@ WorkBuddy 是订阅制，上游按「积分 × 模型倍率」扣费，**不提�
 4. 插件在轮次中途挂载（没见到 `turn/start`）时，那一轮如实显示 `本轮 —`，
    不编造数字；子代理会话共用同一个上游累计，其消耗会并入所属主轮次。
 
-显示 `≈` 是因为两处口径不同：`turnCredits` 只统计流经本机 Host 的请求，
-而 WorkBuddy 的账户余额是每 5 分钟同步一次的上游快照，覆盖你所有终端的消耗。
-实测两者可以差到两倍左右，页脚取的是前者（更贴近「这一轮」）。
+页脚上的积分就是上游给出的原数，不加「≈」也不用本地估算：倍率已由 WorkBuddy 插件乘好。
+需要留意的是两处口径不同——`turnCredits` 只统计流经本机 Host 的请求，而 WorkBuddy 的
+账户余额是每 5 分钟同步一次的上游快照、覆盖你所有终端，两者可以差到两倍左右。
+页脚取的是前者（更贴近「这一轮」）。
+
+「今日积分」与「今日人民币」同口径：取当前上游累计减去北京时间当日首次读到的累计，
+跨重启保留、包含子代理。上游累计回落（重启或换账号）时自动重置当日基线。
 
 ### 人民币是怎么算出来的（用了哪些接口）
 
@@ -89,35 +97,48 @@ WorkBuddy 是订阅制，上游按「积分 × 模型倍率」扣费，**不提�
 **Host 半边**（`index.js`）只依赖会话日志：
 
 - 每收到 `assistant/message`，按上表把该 step 的用量折算成金额并累加到本 Turn；
-- 收到 `turn/end` 时结算，`seq` 自增，并把最近一轮写入
-  `$DSH_HOME/.turn-cost-footer.json`（默认 `~/.dsh/.turn-cost-footer.json`），
+- 收到 `turn/end` 时结算，`seq` 自增，记录进内存历史表（按 `sessionId + turn` 索引），
+  并把最近一轮写入 `$DSH_HOME/.turn-cost-footer.json`（默认 `~/.dsh/.turn-cost-footer.json`），
   所以刷新页面或重启应用后仍能回填最近一轮；
 - 子代理会话的轮次只计入「今日消耗」，不会顶掉你正在看的会话页脚；
 - WorkBuddy 模式下另起一个 1 秒定时器读积分累计（见上）；
 - 只暴露一条只读路由：
 
 ```json
-GET /turn-cost-footer/turn.json
+GET /turn-cost-footer/turn.json?session=<id>&turn=<n>
 {
   "ok": true, "seq": 3, "enabled": true, "showToday": true, "currency": "CNY",
+  "scoped": true,
   "turn": 50, "amount": 0.084, "tokens": 3025392, "model": "deepseek-flash",
-  "provider": "deepseek-account",
-  "ts": 1793974422671, "todayUsage": 0.1589,
-  "credits": { "available": false, "turn": null, "session": null, "last": null,
-               "error": "", "detected": false, "baseline": null, "origin": "" }
+  "provider": "deepseek-account", "ts": 1793974422671, "reason": "completed",
+  "todayUsage": 0.1589,
+  "credits": { "available": false, "turn": null, "today": 90.36, "last": null,
+               "error": "", "detected": true, "total": 586.19,
+               "baseline": 581.94, "todayStart": 495.83, "day": "2026-12-07",
+               "origin": "http://127.0.0.1:39935" }
 }
 ```
 
-WorkBuddy 模式下 `credits.available` 为 `true`，`turn` / `session` / `last` 有值；
-此时页脚用积分文本，`amount` 仍然照算但只作调试参考。
+带 `session` / `turn` 时是「这一行自己的」记录：查不到就返回
+`turn/amount/tokens/model/provider` 全为 `null`，**不退回全局最后一轮**。
+不带参数时返回磁盘上的最近一轮（`scoped: false`）。
+
+`todayUsage` 与 `credits.today` 是全局口径，任何一行来问都返回同一个数；
+`credits.available` 只说明「这一行的 provider 是不是 WorkBuddy、上游积分读到了没有」。
+WorkBuddy 行用积分文本显示，`amount` 仍然照算但只作调试参考。
 还没有任何一轮真实用量时 `amount` 为 `null`，Client 半边据此不显示角标（绝不编造金额）。
 
 **Client 半边**（`client.js`）每秒轮询一次上面的路由：
 
-- `seq` 或积分字段变化时才写 DOM；把 `span.turn-cost-footer-cost` 插到最后一条完成回复的页脚
-  （`[data-clock="end"]` 行里的 `[class*="endInfo"]`，紧跟时间之后），字号取时间的计算样式；
+- 先枚举页面上每一个 `[data-clock="end"]` 页脚，从它所属的
+  `[data-conversation-session]` 和 `[data-turn-tail]` / `[data-chat-turn]` 拿到
+  `(会话, 轮次)`，然后**为这一行单独**请求 `?session=…&turn=…`；
+- 每个会话「最后那一轮」每 tick 重读（记录在 `turn/end` 之后才落定，今日累计也在涨），
+  其余旧行只补查，每 tick 最多 `BACKFILL_PER_POLL = 4` 条；
+- 写到 DOM 时把 `span.turn-cost-footer-cost` 插在时间之后
+  （`[data-clock="end"]` 行里的 `[class*="endInfo"]`），字号取时间的计算样式；
 - 用户消息没有这行页脚，所以永远不会被注入；
-- React 重渲染会重建页脚，靠 `MutationObserver` 加 300 / 1200 / 3000 ms 重试阶梯补插；
+- React 重渲染会重建页脚，靠 `MutationObserver` + 120 ms 合并重绘补插；
 - 所有选择器集中在 `SELECTORS` 一个对象里，DOM 结构变了只改这一处；
 - Host 掉线（插件被停用/卸载）两秒后自动撤掉旧角标。
 
@@ -146,10 +167,11 @@ WorkBuddy 模式下 `credits.available` 为 `true`，`turn` / `session` / `last`
 
 ## 已知限制
 
-- 刷新页面后只回填**最近一轮**；更早的历史页脚不再补金额（线上协议只带一轮）。
+- 每一行的记录只留在 Host 内存里（`HISTORY_TURNS = 200` / `HISTORY_SESSIONS = 40`）：
+  重启或停用/启用插件之后，只有**之后跑完的轮次**才有角标；更早的旧行留白而不是显示错数。
 - 价格表是本地配置，不是账单接口；官方调价时请同步改 `prices`。
-- WorkBuddy 积分的累计值只在进程内存里，**重启应用后清零**；「本次会话累计」因此
-  以本次启动为界，跨重启不累加。
+- WorkBuddy 积分的累计值只在进程内存里，**重启应用后清零**；「今日积分」靠落盘的当日基线
+  （`todayStart`）跨重启续算，重启瞬间的少量误差不可避免。
 - 子代理与主会话共用同一个上游积分累计，无法按会话拆分，只能整体并入主轮次。
 - 会话没有提供「每条消息」的官方页脚插槽，故采用 DOM 注入；这是选择器集中管理的唯一原因。
 
