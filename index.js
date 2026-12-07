@@ -39,7 +39,7 @@ const JSON_HEADERS = {
 };
 
 /** CNY per million tokens, valley price. Peak = valley * peakMultiplier. */
-const DEFAULT_CONFIG = {
+export const DEFAULT_CONFIG = {
   enabled: true,
   showToday: true,
   currency: 'CNY',
@@ -80,7 +80,7 @@ function normalizePrices(raw) {
   return prices;
 }
 
-function normalizeConfig(raw) {
+export function normalizeConfig(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const hours = Array.isArray(src.peakHours)
     ? src.peakHours.filter(
@@ -104,7 +104,7 @@ function normalizeConfig(raw) {
 }
 
 /** Longest matching model-id substring wins; `default` is the fallback. */
-function priceFor(model, prices) {
+export function priceFor(model, prices) {
   const id = String(model || '').toLowerCase();
   let bestKey = '';
   for (const key of Object.keys(prices)) {
@@ -116,7 +116,7 @@ function priceFor(model, prices) {
 }
 
 /** Beijing (UTC+8) calendar parts, independent of the host time zone. */
-function beijingParts(ts) {
+export function beijingParts(ts) {
   const d = new Date(ts + 8 * 3600 * 1000);
   return {
     day: d.toISOString().slice(0, 10),
@@ -125,13 +125,13 @@ function beijingParts(ts) {
   };
 }
 
-function isPeak(cfg, ts) {
+export function isPeak(cfg, ts) {
   const { hour, weekday } = beijingParts(ts);
   if (cfg.weekendValley && (weekday === 0 || weekday === 6)) return false;
   return cfg.peakHours.some(([from, to]) => hour >= from && hour < to);
 }
 
-function costOf(usage, model, cfg, ts) {
+export function costOf(usage, model, cfg, ts) {
   const price = priceFor(model, cfg.prices);
   if (!price) return null;
   const factor = isPeak(cfg, ts) ? cfg.peakMultiplier : 1;
@@ -140,6 +140,35 @@ function costOf(usage, model, cfg, ts) {
   const out = (num(usage.outputTokens, 0) / 1e6) * price.output * factor;
   const amount = hit + miss + out;
   return Number.isFinite(amount) ? amount : null;
+}
+
+/**
+ * 「今日积分」口径。抽成纯函数是为了能被 `selftest.mjs` 断言：
+ * 这条口径踩过一次坑（把 today 挂在 useCredits 后面 → 普通轮次把它抹成 null），
+ * 靠肉眼核路由输出没查出来，是断言能拦的那类错。
+ *
+ * live  = 进程内读数 { total, todayStart }（available 故意不参与判断）
+ * saved = 落盘的上一次今日值 { day, today }
+ */
+export function creditsTodayOf(live, saved, now) {
+  // 用「最后一次读到的」累计就行：轮询偶发失败时 available 会翻成 false，但 total
+  // 还留着上一次的真实读数，不该因为一次抖动就把「今日」抹掉。
+  if (live && Number.isFinite(live.total) && Number.isFinite(live.todayStart)) {
+    const value = live.total - live.todayStart;
+    return value >= 0 ? value : null;
+  }
+  // Host 刚重启、还没读到第一笔：退回上次落盘的今日值（与今天的自然日相符时）。
+  if (saved && saved.day === beijingParts(now).day && Number.isFinite(saved.today)) {
+    return saved.today;
+  }
+  return null;
+}
+
+/** 人民币「今日累计」：跨北京时间 00:00 归零而不是继续累加。 */
+export function todayAfter(state, amount, ts) {
+  const day = beijingParts(ts).day;
+  if (state.todayDay !== day) return { todayDay: day, todayAmount: amount };
+  return { todayDay: day, todayAmount: num(state.todayAmount, 0) + amount };
 }
 
 function emptyState() {
@@ -338,27 +367,13 @@ export function apply(ctx, rawConfig) {
   }
 
   function creditsToday() {
-    // 用「最后一次读到的」累计就行：轮询偶发失败时 available 会翻成 false，但 total
-    // 还留着上一次的真实读数，不该因为一次抖动就把「今日」抹掉。
-    if (Number.isFinite(credits.total) && Number.isFinite(credits.todayStart)) {
-      const value = credits.total - credits.todayStart;
-      return value >= 0 ? value : null;
-    }
-    // Host 刚重启、还没读到第一笔：退回上次落盘的今日值（与今天的自然日相符时）。
-    const saved = state.credits;
-    if (saved && saved.day === beijingParts(Date.now()).day && Number.isFinite(saved.today)) {
-      return saved.today;
-    }
-    return null;
+    return creditsTodayOf(credits, state.credits, Date.now());
   }
 
   function addToday(amount, ts) {
-    const day = beijingParts(ts).day;
-    if (state.todayDay !== day) {
-      state.todayDay = day;
-      state.todayAmount = 0;
-    }
-    state.todayAmount += amount;
+    const next = todayAfter(state, amount, ts);
+    state.todayDay = next.todayDay;
+    state.todayAmount = next.todayAmount;
   }
 
   /**
