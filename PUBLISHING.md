@@ -14,7 +14,7 @@
 | 收录 PR | ✅ #12704 **2026-11-08 已合并**，条目已在 `awesome-dsh-plugin.com` 上线 |
 | 安装串 | ✅ `dsh plugin --profile web add github:qcy-good/turn-cost-footer` |
 | 仓库 topic | ✅ `dsh-plugin`、`deepseek-harness` |
-| 版本说明 | ✅ GitHub Release `v0.2.0`（2026-12-07） |
+| 版本说明 | ✅ GitHub Release `v0.2.5`（2026-12-09） |
 | 描述修订 | ⏳ PR #21522（把「一律按本地价目表折算」改成「WorkBuddy 下显示积分」），等 CI |
 | npm | ❌ 未发布（可选；不发也能上架，只是不显示下载量） |
 | 截图 | ⚠️ `assets/footer.png` 仍是旧排版（金额在时间之前），已与新页脚顺序不一致 |
