@@ -30,6 +30,16 @@ import {
   truthOfPartial,
   todayAfter,
   todayFromHistory,
+  creditsTodayFromHistory,
+  dayFromHistory,
+  creditsDayFromHistory,
+  sameHostProc,
+  freeDecisionOf,
+  settleCredits,
+  turnCreditsOf,
+  allocateByShare,
+  createTurnLedger,
+  modelDisplayName,
 } from './index.js';
 import { scanSession, sessionFileOf } from './prefill.js';
 
@@ -285,8 +295,38 @@ check('同一进程重挂载：累计没断，沿用落盘基线', () => {
   assert.equal(next.committed, 0);
   assert.equal(next.todayStart, 5);
 });
-check('同进程累计回落 = 读数抖动：保守重设基线，不并入今日', () => {
+check('换了账号：上一个账号当天的积分不并进新账号的今日（清空基线）', () => {
+  // 踩过：从 cn 账号切到国际版账号后，新账号的「今日」顶着旧账号的 516.59。
+  // 换账号时上游 total 同样从 0 重来，特征与重启一致，必须靠 account 区分。
   const next = creditsRollOf(
+    { day: '2026-12-07', total: 0, todayStart: 516.59, committed: 516.59, seen: 0, proc: P1, account: 'acct-global' },
+    { day: '2026-12-07', total: 0, todayStart: 0, committed: 516.59, proc: P1, account: 'acct-cn' },
+    DAY7,
+  );
+  assert.equal(next.committed, 0);
+  assert.equal(next.todayStart, 0);
+  assert.equal(next.account, 'acct-global');
+});
+check('同账号同进程：account 原样带回，不影响既有口径', () => {
+  const next = creditsRollOf(
+    { day: '2026-12-07', total: 30, todayStart: 5, committed: 0, seen: null, proc: P1, account: 'acct-cn' },
+    { day: '2026-12-07', total: 30, todayStart: 5, committed: 0, proc: P1, account: 'acct-cn' },
+    DAY7,
+  );
+  assert.equal(next.committed, 0);
+  assert.equal(next.todayStart, 5);
+  assert.equal(next.account, 'acct-cn');
+});
+check('旧状态文件没有 account 字段：不误判为换账号', () => {
+  const next = creditsRollOf(
+    { day: '2026-12-07', total: 3, todayStart: 5, committed: 10, seen: null, proc: P2, account: 'acct-cn' },
+    { day: '2026-12-07', total: 30, todayStart: 5, committed: 10, proc: P1 },
+    DAY7,
+  );
+  // 仍按「换进程」处理：上一个进程那一段并入 committed。
+  assert.equal(next.committed, 35);
+});
+check('同进程累计回落 = 读数抖动：保守重设基线，不并入今日', () => {  const next = creditsRollOf(
     { day: '2026-12-07', total: 2, todayStart: 5, committed: 7, seen: 30, proc: P1 },
     null,
     DAY7,
@@ -403,6 +443,129 @@ check('今日遇到没有 ts 或金额非数的记录就跳过，不猜', () => 
     null,
   ];
   close(todayFromHistory(records, bj(2026, 12, 8, 15, 0)), 1.0);
+});
+// 种子会话（isSeeded）的日志是另一会话的完整副本：同一批 assistant/message 事件
+// 会以不同 sessionId 被回填两遍。实测 2026-12-08 页脚 ¥36.35，真实 ¥19.65，虚高 86%。
+check('种子会话副本：同一事件被记在两个 session 里只算一次', () => {
+  const t = bj(2026, 12, 8, 11, 0);
+  const records = [
+    { sessionId: 'original', turn: 63, amount: 0.934, tokens: 3979979, ts: t },
+    { sessionId: 'seeded', turn: 63, amount: 0.934, tokens: 3979979, ts: t },
+    { sessionId: 'seeded2', turn: 63, amount: 0.934, tokens: 3979979, ts: t },
+  ];
+  close(todayFromHistory(records, bj(2026, 12, 8, 15, 0)), 0.934);
+});
+check('不同轮次即便金额相同也各自计入（去重键含 ts 与 tokens）', () => {
+  const records = [
+    { sessionId: 's', turn: 1, amount: 0.5, tokens: 1000, ts: bj(2026, 12, 8, 10, 0) },
+    { sessionId: 's', turn: 2, amount: 0.5, tokens: 1000, ts: bj(2026, 12, 8, 10, 1) },
+  ];
+  close(todayFromHistory(records, bj(2026, 12, 8, 15, 0)), 1.0);
+});
+
+// 页脚一行只应该显示它自己那个渠道的钱。实测 2026-12-08：原生 DeepSeek 的行显示
+// 「今日 ¥20.30」，可其中 ¥17.91 是 workbuddy 的、¥2.20 是 workbuddy-global 的，
+// 原生实际只有 ¥0.19。把不同渠道加在一起就是编数。
+check('今日按渠道分开：原生 DeepSeek 的行不背 WorkBuddy 的钱', () => {
+  const records = [
+    { sessionId: 'a', turn: 1, amount: 0.1893, tokens: 100, provider: 'deepseek-account', ts: bj(2026, 12, 8, 11, 0) },
+    { sessionId: 'b', turn: 1, amount: 17.9148, tokens: 200, provider: 'workbuddy', ts: bj(2026, 12, 8, 12, 0) },
+    { sessionId: 'c', turn: 1, amount: 2.1996, tokens: 300, provider: 'workbuddy-global', ts: bj(2026, 12, 8, 13, 0) },
+  ];
+  const now = bj(2026, 12, 8, 15, 0);
+  close(todayFromHistory(records, now, 'deepseek-account'), 0.1893);
+  close(todayFromHistory(records, now, 'workbuddy'), 17.9148);
+  close(todayFromHistory(records, now, 'workbuddy-global'), 2.1996);
+  // 不传 provider 时保持旧的全渠道合计，诊断口径不变。
+  close(todayFromHistory(records, now), 20.3037);
+});
+
+// 今日积分同理：WorkBuddy 的积分不该出现在原生 DeepSeek 的行上。
+check('今日积分按渠道分开', () => {
+  const t = bj(2026, 12, 8, 12, 0);
+  const records = [
+    { sessionId: 'a', turn: 1, creditsTurn: 33.3, creditsVer: CREDITS_VER, tokens: 1, provider: 'workbuddy', ts: t },
+    { sessionId: 'b', turn: 1, creditsTurn: 0, creditsVer: CREDITS_VER, tokens: 2, provider: 'workbuddy-global', ts: t },
+  ];
+  close(creditsTodayFromHistory(records, bj(2026, 12, 8, 15, 0), 'workbuddy'), 33.3);
+  close(creditsTodayFromHistory(records, bj(2026, 12, 8, 15, 0), 'workbuddy-global'), 0);
+  // 原生 DeepSeek 当天没有积分快照 → null（不是 0），让调用方回退到别的口径。
+  assert.equal(creditsTodayFromHistory(records, bj(2026, 12, 8, 15, 0), 'deepseek-account'), null);
+});
+
+// 这是用户 2026-12-08 截图报的那个 bug 的回归用例：
+// 「本轮 31.94 · 今日 0.57」——本轮比今日还大，因为「今日」取的是重启后归零的上游累加器。
+check('今日积分从 history 求和：重启后不会缩水成重启后那一小截', () => {
+  const t1 = bj(2026, 12, 8, 15, 44);
+  const t2 = bj(2026, 12, 8, 16, 13);
+  const records = [
+    { sessionId: 's', turn: 71, creditsTurn: 33.3, creditsVer: CREDITS_VER, tokens: 10, provider: 'workbuddy', ts: t1 },
+    { sessionId: 's', turn: 72, creditsTurn: 53.62, creditsVer: CREDITS_VER, tokens: 20, provider: 'workbuddy', ts: t2 },
+  ];
+  const today = creditsTodayFromHistory(records, bj(2026, 12, 8, 18, 0), 'workbuddy');
+  close(today, 86.92);
+  // 关键不变量：今日 ≥ 当天任何一轮的本轮。
+  assert.ok(today >= 53.62, '今日必须 ≥ 本轮，否则就是口径串了');
+});
+
+// 没有 CREDITS_VER 的老记录是在「跨进程基线」上算的，可能是荒谬值，不能计入。
+check('今日积分忽略没有 CREDITS_VER 的老记录', () => {
+  const records = [
+    { sessionId: 's', turn: 1, creditsTurn: 70.41, tokens: 1, provider: 'workbuddy', ts: bj(2026, 12, 8, 10, 0) },
+    { sessionId: 's', turn: 2, creditsTurn: 5, creditsVer: CREDITS_VER, tokens: 2, provider: 'workbuddy', ts: bj(2026, 12, 8, 11, 0) },
+  ];
+  close(creditsTodayFromHistory(records, bj(2026, 12, 8, 15, 0), 'workbuddy'), 5);
+});
+
+check('今日积分没有 ts 或跨日的记录都不计', () => {
+  const records = [
+    { sessionId: 's', turn: 1, creditsTurn: 5, creditsVer: CREDITS_VER, tokens: 1, provider: 'workbuddy', ts: bj(2026, 12, 7, 23, 0) },
+    { sessionId: 's', turn: 2, creditsTurn: 7, creditsVer: CREDITS_VER, tokens: 2, provider: 'workbuddy', ts: null },
+  ];
+  assert.equal(creditsTodayFromHistory(records, bj(2026, 12, 8, 15, 0), 'workbuddy'), null);
+});
+
+// 历史行的「当日」：该轮所在日、截至该轮结束的累计。
+// 用户 m01390：昨天的行不该在跨过 00:00 后显示「今日 0.00」——那是标签锚错了。
+check('dayFromHistory 只算该轮所在日、且截至该轮', () => {
+  const records = [
+    { sessionId: 's', turn: 1, amount: 0.5, tokens: 10, provider: 'deepseek-account', ts: bj(2026, 12, 8, 10, 0) },
+    { sessionId: 's', turn: 2, amount: 1.0, tokens: 20, provider: 'deepseek-account', ts: bj(2026, 12, 8, 12, 0) },
+    { sessionId: 's', turn: 3, amount: 2.0, tokens: 30, provider: 'deepseek-account', ts: bj(2026, 12, 8, 14, 0) },
+    { sessionId: 's', turn: 4, amount: 9.0, tokens: 40, provider: 'deepseek-account', ts: bj(2026, 12, 7, 22, 0) },
+    { sessionId: 's', turn: 5, amount: 5.0, tokens: 50, provider: 'deepseek-account', ts: bj(2026, 12, 8, 20, 0) },
+    { sessionId: 's', turn: 6, amount: 7.0, tokens: 60, provider: 'workbuddy', ts: bj(2026, 12, 8, 12, 30) },
+  ];
+  // 12:00 那轮结束时的当日累计 = 0.5 + 1.0（不含 14:00/20:00、昨天、别的渠道）。
+  close(dayFromHistory(records, bj(2026, 12, 8, 12, 0), 'deepseek-account'), 1.5);
+  close(dayFromHistory(records, bj(2026, 12, 8, 14, 0), 'deepseek-account'), 3.5);
+  // 昨天的轮次只看昨天：只有它自己。
+  close(dayFromHistory(records, bj(2026, 12, 7, 23, 0), 'deepseek-account'), 9.0);
+  // ts 不合法 → null（宁可空着也不猜）。
+  assert.equal(dayFromHistory(records, null, 'deepseek-account'), null);
+});
+
+// 种子会话（isSeeded 日志副本）的事件指纹相同，只算一次——与 todayFromHistory 同一约束。
+check('dayFromHistory 对同一事件只算一次', () => {
+  const ts = bj(2026, 12, 8, 12, 0);
+  const records = [
+    { sessionId: 'a', turn: 1, amount: 1.0, tokens: 5, provider: 'deepseek-account', ts },
+    { sessionId: 'seed', turn: 1, amount: 1.0, tokens: 5, provider: 'deepseek-account', ts },
+  ];
+  close(dayFromHistory(records, bj(2026, 12, 8, 13, 0), 'deepseek-account'), 1.0);
+});
+
+check('creditsDayFromHistory：只算定格过积分的轮次，回填轮不计（下界）', () => {
+  const records = [
+    { sessionId: 's', turn: 1, creditsTurn: 5, creditsVer: CREDITS_VER, tokens: 10, provider: 'workbuddy', ts: bj(2026, 12, 8, 10, 0) },
+    { sessionId: 's', turn: 2, creditsTurn: 7, creditsVer: CREDITS_VER, tokens: 20, provider: 'workbuddy', ts: bj(2026, 12, 8, 12, 0) },
+    // 回填轮：有金额、没积分。
+    { sessionId: 's', turn: 3, amount: 3, tokens: 30, provider: 'workbuddy', ts: bj(2026, 12, 8, 13, 0) },
+  ];
+  close(creditsDayFromHistory(records, bj(2026, 12, 8, 11, 0), 'workbuddy'), 5);
+  close(creditsDayFromHistory(records, bj(2026, 12, 8, 14, 0), 'workbuddy'), 12);
+  // 今天没有定格积分 → null，调用方回退到别的口径。
+  assert.equal(creditsDayFromHistory(records, bj(2026, 12, 9, 1, 0), 'workbuddy'), null);
 });
 
 console.log('[6] 配置归一');
@@ -650,7 +813,9 @@ await checkZstd('读不到的日志不抛异常（放弃回填而不是拖垮 Ho
 
 // ---- client.js 纯函数：模块是 ModuleLoader bundle，用 vm 搭一个最小外壳取出 __pure。
 // 不引入 jsdom：这里只验证拼字符串的规则，DOM 一行都不碰。
-const clientSrc = fs.readFileSync('./client.js', 'utf8');
+// 用模块自身所在目录拼绝对路径：容器 check-all.ps1 从容器根启动本文件，
+// 相对 cwd 的 './client.js' 在那里会 ENOENT（v0.2.4 就是这么红过一次）。
+const clientSrc = fs.readFileSync(new URL('./client.js', import.meta.url), 'utf8');
 let clientPure = null;
 {
   let captured = null;
@@ -677,17 +842,36 @@ check('client.js 暴露了 __pure（selftest 钩子）', () => {
   assert.ok(clientPure && typeof clientPure.chipText === 'function');
 });
 
-check('缺积分快照的 WorkBuddy 行整行退回金额，不显示「—」也不混单位', () => {
+check('积分没测到的 WorkBuddy 行仍走积分口径，整项留空而不是退回人民币', () => {
+  // 2026-12-08 用户报（m12174）：这一行该显示积分，页脚却是「本轮 ¥0.40 · 今日 ¥6.85」。
+  // 旧行为是「没量到就整行退回人民币」——那是拿本地价格表给一次**没按这个口径收费**的
+  // 调用编金额，比留白更误导。单位由渠道决定，量不到就不写这一项。
+  // 2026-12-08 m12956 用户定口径：「实在没有数据的那就不显示了呗」——不写「—」。
   const view = {
     turn: 31, amount: 1.4368, currency: 'CNY', tokens: 13495825, model: 'deepseek-v4.1-flash',
-    provider: 'workbuddy', creditsTurn: null, creditsToday: null, useCredits: false,
+    provider: 'workbuddy', creditsTurn: null, creditsToday: 9.01, useCredits: true,
     providerIsWorkBuddy: true, todayUsage: 4.82,
   };
   const text = clientPure.chipText(view);
-  assert.ok(!text.includes('—'), '不应出现占位破折号：' + text);
-  assert.ok(text.includes('¥1.44'), '应退回按 token 折算的金额：' + text);
-  assert.ok(!text.includes('积分'), '整行不许混入积分单位：' + text);
-  assert.ok(text.includes('¥4.82'), '今日也要跟着退回金额：' + text);
+  assert.ok(!text.includes('¥'), 'WorkBuddy 行不许退回人民币：' + text);
+  assert.ok(!text.includes('—'), '没数据就不显示，不写占位符：' + text);
+  assert.ok(!text.includes('本轮'), '本轮没测到就整项不写：' + text);
+  assert.ok(text.includes('9.01'), '今日仍要有真实积分：' + text);
+});
+
+check('viewOf：WorkBuddy 行即使 creditsTurn 为 null 也判 useCredits', () => {
+  // 直接锁住根因：单位由 record.credits.available（渠道）决定，不由 creditsTurn 决定。
+  const record = {
+    turn: 93, amount: 0.39535336, currency: 'CNY', tokens: 4383535,
+    model: 'deepseek-v4.1-flash-sg', provider: 'workbuddy-global',
+    todayUsage: 6.85,
+    credits: { available: true, turn: null, today: 9.01, free: false },
+  };
+  const view = clientPure.viewOf(record);
+  assert.equal(view.useCredits, true, 'WorkBuddy 渠道一律用积分口径');
+  assert.equal(view.creditsTurn, null, '本轮确实没测到，保留 null');
+  const text = clientPure.chipText(view);
+  assert.ok(!text.includes('¥'), '不许退回人民币：' + text);
 });
 
 check('有积分快照的 WorkBuddy 行仍按积分显示', () => {
@@ -701,16 +885,417 @@ check('有积分快照的 WorkBuddy 行仍按积分显示', () => {
   assert.ok(!text.includes('¥'), '有积分时不该混入金额：' + text);
 });
 
-check('缺积分的行在 tooltip 里说明是折算值，不伪装成实测', () => {
-  // viewOf 只会产出两种形态：有快照(useCredits=true, providerIsWorkBuddy=true)
-  // 或没快照(useCredits=false, providerIsWorkBuddy=true)，这里要后者。
+check('老行（不是今天）人民币显示「当日」，取该轮所在日累计', () => {
+  // 用户 m01390：12月8日 22:14 的行在 12月9日 凌晨显示「今日 0.00」——数字没错，锚点错了。
+  const view = {
+    turn: 9, amount: 0.75, currency: 'CNY', tokens: 1000, model: 'deepseek-v4.1-flash',
+    provider: 'deepseek-account', creditsTurn: null, creditsToday: null, useCredits: false,
+    sameDay: false, todayUsage: 0, dayUsage: 3.5,
+  };
+  const text = clientPure.chipText(view);
+  assert.ok(text.includes('当日'), '老行应显示「当日」：' + text);
+  assert.ok(!text.includes('今日'), '老行不该写「今日」：' + text);
+  assert.ok(text.includes('3.50'), '应取该轮所在日累计：' + text);
+});
+
+check('老行（不是今天）积分显示「当日」积分', () => {
+  const view = {
+    turn: 9, amount: 0.75, currency: 'CNY', tokens: 1000, model: 'deepseek-v4.1-flash',
+    provider: 'workbuddy', creditsTurn: 0.75, creditsToday: 0, creditsDay: 12.5,
+    useCredits: true, sameDay: false, todayUsage: null,
+  };
+  const text = clientPure.chipText(view);
+  assert.ok(text.includes('当日') && text.includes('12.50'), '老行积分应显示当天累计：' + text);
+  assert.ok(!text.includes('今日'), '老行不该写「今日」：' + text);
+});
+
+check('viewOf：老记录带出 sameDay / dayUsage / creditsDay', () => {
+  const record = {
+    turn: 9, amount: 0.75, currency: 'CNY', tokens: 1000, model: 'deepseek-v4.1-flash',
+    provider: 'workbuddy', sameDay: false, dayUsage: 3.5, todayUsage: 0,
+    credits: { available: true, turn: 0.75, today: 0, dayUsage: 12.5, free: false },
+  };
+  const view = clientPure.viewOf(record);
+  assert.equal(view.sameDay, false);
+  close(view.dayUsage, 3.5);
+  close(view.creditsDay, 12.5);
+});
+
+check('积分没测到的行在 tooltip 里说明「—」是没测到，不是扣了 0', () => {
+  // viewOf 现在只有一种 WorkBuddy 形态：useCredits=true（渠道决定），creditsTurn 可为 null。
   const view = {
     turn: 31, amount: 1.4368, currency: 'CNY', tokens: 13495825, model: 'deepseek-v4.1-flash',
-    provider: 'workbuddy', creditsTurn: null, creditsToday: null, useCredits: false,
+    provider: 'workbuddy', creditsTurn: null, creditsToday: 9.01, useCredits: true,
     providerIsWorkBuddy: true, todayUsage: 4.82,
   };
   const title = clientPure.chipTitle(view);
-  assert.ok(/折算/.test(title), 'tooltip 应说明这是折算：' + title);
+  assert.ok(/没测到/.test(title), 'tooltip 应说明本轮没测到：' + title);
+});
+
+check('免费区（上游明确回 0 积分）写「免费」，不写「0.00 积分」也不折算金额', () => {
+  // 2026-12-08 踩过：国际版 turns=418 / total=0 / 余额 45 分钟未动，页脚却显示
+  // 「本轮 ¥1.93 · 今日 ¥4.38」——那是拿本地价格表给一次没有计费的调用编的钱。
+  const view = {
+    turn: 89, amount: 1.93143504, currency: 'CNY', tokens: 10536979, model: 'deepseek-v4.1-flash',
+    provider: 'workbuddy-global', creditsTurn: 0, creditsToday: 0, useCredits: true,
+    providerIsWorkBuddy: true, free: true, todayUsage: 4.38253044,
+  };
+  const text = clientPure.chipText(view);
+  assert.ok(text.includes('免费'), '应明确写「免费」：' + text);
+  assert.ok(!text.includes('¥'), '免费行绝不能退回人民币折算：' + text);
+  // 只禁止「本轮 0.00 积分」这种写法（读起来像扣了 0）；「今日 0.00 积分」是要保留的，
+  // 用户得一眼看出今天没花钱（见 chipText 免费分支的注释）。页脚不写 `=`（m01103）。
+  assert.ok(!/本轮\s*=?\s*0\.00\s*积分/.test(text), '本轮不该写成扣了 0 积分：' + text);
+  assert.ok(/今日\s*=?\s*0\.00\s*积分/.test(text), '免费行要给出今日 0，让用户看到今天没花：' + text);
+});
+
+check('免费行的 tooltip 说明这是实测 0 而不是没测到', () => {
+  const view = {
+    turn: 89, amount: 1.93143504, currency: 'CNY', tokens: 10536979, model: 'deepseek-v4.1-flash',
+    provider: 'workbuddy-global', creditsTurn: 0, creditsToday: 0, useCredits: true,
+    providerIsWorkBuddy: true, free: true, todayUsage: 4.38253044,
+  };
+  const title = clientPure.chipTitle(view);
+  assert.ok(/0 积分/.test(title), 'tooltip 应点明上游回了 0 积分：' + title);
+  assert.ok(/不是没测到/.test(title), '要能和「没测到」区分开：' + title);
+});
+
+check('非免费的普通积分行不受 free 标记影响', () => {
+  const view = {
+    turn: 69, amount: 0.02, currency: 'CNY', tokens: 1000, model: 'deepseek-v4.1-flash',
+    provider: 'workbuddy', creditsTurn: 96.57, creditsToday: 145.88, useCredits: true,
+    providerIsWorkBuddy: true, free: false, todayUsage: null,
+  };
+  const text = clientPure.chipText(view);
+  assert.ok(text.includes('96.57'), '仍按积分显示：' + text);
+  assert.ok(!text.includes('免费'), '不该出现免费字样：' + text);
+});
+
+// ── 本轮积分的兜底链：差值 > 上游自报 last > 免费 0 > 未知 ─────────────────
+// 踩过（2026-12-08 21:48）：插件在轮次中途重挂载，没有 turn/start，差值无从算起，
+// 页脚只能显示「—」。上游其实一直带着 `turnCredits.last`（最近一次请求实际扣的积分），
+// 它不需要基线，永远能给出真数——比「测不到」有用得多。
+check('差值可用时优先用差值（不含两轮之间的空闲消耗）',
+  () => assert.deepEqual(turnCreditsOf({ delta: 0.42, last: 0.09 }), { value: 0.42, source: 'delta' }));
+check('差值不可用（中途挂载、没有基线）→ 退到上游自报的 last',
+  () => assert.deepEqual(turnCreditsOf({ delta: null, last: 0.23 }), { value: 0.23, source: 'last' }));
+check('差值为 0（还没计价）→ 用 last，而不是把未知说成 0',
+  () => assert.deepEqual(turnCreditsOf({ delta: 0, last: 0.11 }), { value: 0.11, source: 'last' }));
+check('本区确认免费且读数是 0 → 如实报 0，并标明来源是免费',
+  () => assert.deepEqual(turnCreditsOf({ delta: 0, last: 0, zeroCredit: true }), { value: 0, source: 'free' }));
+check('差值 0、last 也 0、本区未确认免费 → null（页脚显示「—」，不谎报 0）',
+  () => assert.deepEqual(turnCreditsOf({ delta: 0, last: 0 }), { value: null, source: 'unknown' }));
+check('全都读不到 → null',
+  () => assert.deepEqual(turnCreditsOf({ delta: null, last: null }), { value: null, source: 'unknown' }));
+check('空输入 → null（不猜）', () => assert.deepEqual(turnCreditsOf(null), { value: null, source: 'unknown' }));
+
+// ── 并发分摊：本轮消耗按 token 占比切分 ───────────────────────────────────
+// 这是 2026-12-08 那次重构的核心。根因：上游 turnCredits 是一个区一份的全局累加器，
+// 没有任何「这笔钱属于哪一轮」的信息；旧代码每区只存一条标量基线，并发会话的 turn/start
+// 会把它一路抬高，先开始的那一轮定格时差值为负 → null（实测 112 轮里 91 轮 null，
+// 有并发时失败率 93%、无并发只有 24%）。改为按 session#turn 存基线 + token 占比分摊。
+check('没有并发会话 → 比例 1，结果就是精确差值，不做任何折算',
+  () => assert.equal(allocateByShare(1.2, 5000, 0), 1.2));
+check('两个会话各占一半 token → 各分走一半积分',
+  () => assert.equal(allocateByShare(1.0, 5000, 5000), 0.5));
+check('本轮 token 是别人的三倍 → 分走四分之三',
+  () => assert.equal(allocateByShare(4.0, 3000, 1000), 3.0));
+check('别人 token 极大时本轮份额趋近 0，但仍是正数而非 null',
+  () => {
+    const share = allocateByShare(100, 1, 1e9);
+    assert.ok(share > 0 && share < 1e-6, '应是一个极小正数：' + share);
+  });
+check('份额不可能超过整个窗口的增量（钳到 1）',
+  () => assert.equal(allocateByShare(2.0, 5000, -5), 2.0));
+check('自己和别人都是 0 token → 无从分摊，返回 null（不猜）',
+  () => assert.equal(allocateByShare(1.5, 0, 0), null));
+check('增量为 0 → 0（这一拍确实没涨，不是未知）',
+  () => assert.equal(allocateByShare(0, 5000, 5000), 0));
+check('增量为负（累计回落）→ null，不编数',
+  () => assert.equal(allocateByShare(-0.3, 5000, 0), null));
+check('增量为 NaN → null',
+  () => assert.equal(allocateByShare(NaN, 5000, 0), null));
+check('本轮 token 缺失但别人有 → 分不到，返回 0 而不是 null',
+  () => assert.equal(allocateByShare(1.0, null, 5000), 0));
+
+// ── 积分定格：多次读数如何收敛成一个数 ─────────────────────────────────────
+// 踩过（2026-12-08 m12174）：WorkBuddy 轮次页脚显示「本轮 ¥0.40 · 今日 ¥6.85」。
+// 上游计价比 turn/end 晚，定格那一拍读到 0 或读不到；旧逻辑据此认定「没量到」，
+// 客户端就把整行退回人民币。收敛规则必须让「未知」保持未知，让「真扣费」优先。
+check('定格读数里出现过正数，就取那个正数（真实扣费最可信）',
+  () => assert.equal(settleCredits([0, 0.33], false), 0.33));
+check('多次读数有正数时取最近一个正数',
+  () => assert.equal(settleCredits([0.12, null, 0.35], false), 0.35));
+check('全是 0 且本区未确认免费 → null，不能把「还没计价」谎报成 0',
+  () => assert.equal(settleCredits([0, 0, 0], false), null));
+check('全是 0 但本区已确认免费 → 0（这是上游亲口报的实测值）',
+  () => assert.equal(settleCredits([0], true), 0));
+check('全都读不到 → null',
+  () => assert.equal(settleCredits([null, null], false), null));
+check('读不到夹杂正数 → 取正数',
+  () => assert.equal(settleCredits([null, 0.5, null], false), 0.5));
+check('空样本 → null（不猜）', () => assert.equal(settleCredits([], false), null));
+
+// ── 同一进程判定：毫秒级启动时刻抖动不能算「换了进程」 ───────────────────────
+// 踩过（2026-12-08）：落盘 proc 是 40996-1796721010881，重挂载后算成 ...880，
+// 同一个 Host 进程被当成重启，当日已计的 committed 每重挂载一次就被重复并入一遍
+// （1.71 = 3 × 0.57），而真正的 516.59 反而在一次误判里被清成 0。
+check('同一 pid、启动时刻差 1ms 判为同一进程（毫秒抖动不算重启）',
+  () => assert.equal(sameHostProc('40996-1796721010881', '40996-1796721010880'), true));
+check('同一 pid、启动时刻差 2ms 判为同一进程',
+  () => assert.equal(sameHostProc('40996-1796721010880', '40996-1796721010882'), true));
+check('pid 不同必然换了进程',
+  () => assert.equal(sameHostProc('40996-1796721010880', '41000-1796721010880'), false));
+check('同一 pid 但启动时刻差很多（真重启）判为换了进程',
+  () => assert.equal(sameHostProc('40996-1796721010880', '40996-1796721099999'), false));
+check('落盘没有 proc 时不能当成同一进程',
+  () => assert.equal(sameHostProc('', '40996-1796721010880'), false));
+check('proc 格式不认识时保守判为换了进程',
+  () => assert.equal(sameHostProc('garbage', '40996-1796721010880'), false));
+
+// ── 免费判定的跨重启粘性 ───────────────────────────────────────────────────
+// 踩过（2026-12-08 21:01）：重启后 turns 随进程归零，只看这一拍就判不出免费，
+// 国际版那行从「本轮免费」退回「本轮 ¥0.84 · 今日 ¥6.11」。
+check('读数够判定时确认免费，并记下当天与账号',
+  () => {
+    const d = freeDecisionOf({
+      total: 0, turns: 563, unknownTurns: 0, account: 'acc1', day: '2026-12-08',
+      currentFree: false, currentDay: '', currentAccount: '',
+    });
+    assert.equal(d.free, true);
+    assert.equal(d.day, '2026-12-08');
+    assert.equal(d.account, 'acc1');
+  });
+
+check('重启后 turns=0（这一拍证明不了）沿用同一天同账号的免费结论',
+  () => {
+    const d = freeDecisionOf({
+      total: 0, turns: 0, unknownTurns: 0, account: 'acc1', day: '2026-12-08',
+      currentFree: true, currentDay: '2026-12-08', currentAccount: 'acc1',
+    });
+    assert.equal(d.free, true, '重启后不该丢掉免费结论');
+    assert.equal(d.day, '2026-12-08');
+  });
+
+check('扣了钱（total>0）立刻取消免费，哪怕上次说是免费',
+  () => {
+    const d = freeDecisionOf({
+      total: 1.5, turns: 0, unknownTurns: 0, account: 'acc1', day: '2026-12-08',
+      currentFree: true, currentDay: '2026-12-08', currentAccount: 'acc1',
+    });
+    assert.equal(d.free, false, '真扣了钱的行绝不能显示免费');
+  });
+
+check('昨天的免费结论不能带到今天',
+  () => {
+    const d = freeDecisionOf({
+      total: 0, turns: 0, unknownTurns: 0, account: 'acc1', day: '2026-12-09',
+      currentFree: true, currentDay: '2026-12-08', currentAccount: 'acc1',
+    });
+    assert.equal(d.free, false, '跨日后要重新证明');
+  });
+
+check('换了账号的免费结论不能沿用',
+  () => {
+    const d = freeDecisionOf({
+      total: 0, turns: 0, unknownTurns: 0, account: 'acc2', day: '2026-12-08',
+      currentFree: true, currentDay: '2026-12-08', currentAccount: 'acc1',
+    });
+    assert.equal(d.free, false, '换账号后要重新证明');
+  });
+
+check('上游沉默过（unknownTurns>0）时不能断定免费',
+  () => {
+    const d = freeDecisionOf({
+      total: 0, turns: 10, unknownTurns: 3, account: 'acc1', day: '2026-12-08',
+      currentFree: false, currentDay: '', currentAccount: '',
+    });
+    assert.equal(d.free, false, 'unknownTurns>0 时 total=0 可能只是没测到');
+  });
+
+// ── 模型显示名 ─────────────────────────────────────────────────────────────
+// 会话日志写的是内部路由 id（原生 DeepSeek 一律 `deepseek-flash`，实测 11829 条），
+// 照抄到页脚括号里会让用户认不出这是哪个模型。
+check('原生 DeepSeek 的内部 id 换成产品名',
+  () => {
+    assert.equal(modelDisplayName('deepseek-flash'), 'DeepSeek-V4.1-Flash');
+  });
+
+check('WorkBuddy 的模型 id 保持可读',
+  () => {
+    assert.equal(modelDisplayName('deepseek-v4.1-flash'), 'DeepSeek-V4.1-Flash');
+    assert.equal(modelDisplayName('minimax-m4'), 'MiniMax-M4');
+  });
+
+check('表里没有的 id 原样返回，不猜',
+  () => {
+    assert.equal(modelDisplayName('some-new-model'), 'some-new-model');
+  });
+
+check('空模型名返回 null 而不是空串',
+  () => {
+    assert.equal(modelDisplayName(''), null);
+    assert.equal(modelDisplayName(null), null);
+  });
+
+// ── 轮次台账：并发分摊 ─────────────────────────────────────────────────────
+// 这一组是 2026-12-08 那次排查的核心回归。之前 112 个 WorkBuddy 轮次里 91 个积分是
+// null（81%），有并发时失败率 93%：每区只存一个标量基线，并发会话的 turn/start
+// 互相覆盖，先开始那轮定格时 `total − 基线` 变成负数。
+// 注意：这些用例测的是**真实实现**，不是复刻。曾经因为复刻自测，闭包里三个函数被
+// 一段孤立注释整块注释掉都没被发现。
+
+const R = 'global';
+/** 造一个「上游累加器 + 台账」的小环境，模拟真实事件序列。 */
+function makeEnv(price = 0.00002) {
+  const ledger = createTurnLedger({ limit: 64 });
+  let total = 100;
+  const spend = (tokens) => tokens * price;
+  return {
+    ledger,
+    get total() {
+      return total;
+    },
+    start(sid, turn) {
+      ledger.setBaseline(R, ledger.keyOf(sid, turn), total, 0);
+    },
+    burn(sid, turn, tokens) {
+      const key = ledger.keyOf(sid, turn);
+      const prev = (ledger.getBaseline(R, key) || {}).tokens || 0;
+      ledger.bumpTokens(R, key, prev + tokens);
+      total += spend(tokens);
+    },
+    freeze(sid, turn) {
+      const value = ledger.estimate(sid, turn, R, total);
+      ledger.commit(sid, turn, R, total, value);
+      ledger.drop(sid, turn, R);
+      return value;
+    },
+    peek(sid, turn) {
+      return ledger.getBaseline(R, ledger.keyOf(sid, turn));
+    },
+    spend,
+  };
+}
+
+check('台账：无并发时就是精确差值，不做任何折算', () => {
+  const env = makeEnv();
+  const before = env.total;
+  env.start('A', 1);
+  env.burn('A', 1, 1000);
+  const got = env.freeze('A', 1);
+  assert.ok(Math.abs(got - (env.total - before)) < 1e-9, `应为精确差值，实际 ${got}`);
+});
+
+check('台账：两轮并发各拿自己 token 对应的份额', () => {
+  const env = makeEnv();
+  env.start('A', 1);
+  env.start('B', 1);
+  env.burn('A', 1, 3000);
+  env.burn('B', 1, 1000);
+  const a = env.freeze('A', 1);
+  const b = env.freeze('B', 1);
+  assert.ok(Math.abs(a - env.spend(3000)) < 1e-9, `A 应 ${env.spend(3000)}，实际 ${a}`);
+  assert.ok(Math.abs(b - env.spend(1000)) < 1e-9, `B 应 ${env.spend(1000)}，实际 ${b}`);
+});
+
+check('台账：先开始的轮次先定格也不为 null（旧代码必报 null 的形态）', () => {
+  const env = makeEnv();
+  env.start('A', 1);
+  env.start('B', 1);
+  env.burn('B', 1, 2000);
+  env.burn('A', 1, 2000);
+  const a = env.freeze('A', 1);
+  assert.ok(a !== null && a > 0, `先开始先定格必须是正数，实际 ${a}`);
+  const b = env.freeze('B', 1);
+  assert.ok(b !== null && b > 0, `后定格也必须是正数，实际 ${b}`);
+});
+
+check('台账：三轮并发份额之和等于窗口增量（不许重复认领）', () => {
+  const env = makeEnv();
+  const before = env.total;
+  for (const s of ['A', 'B', 'C']) env.start(s, 1);
+  for (const s of ['A', 'B', 'C']) env.burn(s, 1, 1000);
+  const vals = ['A', 'B', 'C'].map((s) => env.freeze(s, 1));
+  const sum = vals.reduce((x, y) => x + y, 0);
+  const window = env.total - before;
+  assert.ok(Math.abs(sum - window) < 1e-9, `份额之和应等于窗口增量：${sum} vs ${window}`);
+});
+
+check('台账：已结束的轮次不再参与后续分摊', () => {
+  const env = makeEnv();
+  env.start('A', 1);
+  env.burn('A', 1, 5000);
+  env.freeze('A', 1);
+  const before = env.total;
+  env.start('B', 1);
+  env.burn('B', 1, 1000);
+  const b = env.freeze('B', 1);
+  assert.ok(Math.abs(b - (env.total - before)) < 1e-9, `A 结束后 B 应拿全额，实际 ${b}`);
+});
+
+check('台账：estimate 是只读的，重试多次不会重复记账', () => {
+  const env = makeEnv();
+  env.start('A', 1);
+  env.start('B', 1);
+  env.burn('A', 1, 2000);
+  env.burn('B', 1, 2000);
+  const beforeA = { ...env.peek('A', 1) };
+  const beforeB = { ...env.peek('B', 1) };
+  for (let i = 0; i < 5; i += 1) env.ledger.estimate('A', 1, R, env.total);
+  assert.equal(env.peek('A', 1).total, beforeA.total, 'estimate 不能改自己的基线');
+  assert.equal(env.peek('B', 1).total, beforeB.total, 'estimate 不能改别人的基线');
+  assert.equal(env.peek('B', 1).credit, beforeB.credit, 'estimate 不能给别人记账');
+});
+
+check('台账：并发结束后下一轮恢复精确', () => {
+  const env = makeEnv();
+  env.start('A', 1);
+  env.start('B', 1);
+  env.burn('A', 1, 3000);
+  env.burn('B', 1, 3000);
+  env.freeze('A', 1);
+  env.freeze('B', 1);
+  const before = env.total;
+  env.start('C', 1);
+  env.burn('C', 1, 1000);
+  const c = env.freeze('C', 1);
+  assert.ok(Math.abs(c - (env.total - before)) < 1e-9, `应恢复全额，实际 ${c}`);
+});
+
+check('台账：同一轮重复设基线只保留最早那次', () => {
+  const env = makeEnv();
+  env.start('A', 1);
+  const first = env.peek('A', 1).total;
+  env.burn('A', 1, 1000);
+  // 中途挂载补记会再次 setBaseline，但不能覆盖真正的起点。
+  env.start('A', 1);
+  assert.equal(env.peek('A', 1).total, first, '重复设基线不能覆盖最早的起点');
+});
+
+check('台账：没有基线的轮次（插件中途挂载）返回 null 而不是瞎猜', () => {
+  const env = makeEnv();
+  env.burn('X', 1, 1000);
+  assert.equal(env.ledger.estimate('X', 1, R, env.total), null);
+});
+
+check('台账：累计回落（换进程/上游抖动）返回 null 而不是负数', () => {
+  const env = makeEnv();
+  env.start('A', 1);
+  // 直接用一个比基线小的 total 模拟回落。
+  assert.equal(env.ledger.estimate('A', 1, R, env.total - 50), null);
+});
+
+check('台账：轮次 key 带会话 id，两个会话的 turn 5 不互相覆盖', () => {
+  const env = makeEnv();
+  env.start('A', 5);
+  env.start('B', 5);
+  env.burn('A', 5, 1000);
+  env.burn('B', 5, 3000);
+  const a = env.freeze('A', 5);
+  const b = env.freeze('B', 5);
+  assert.ok(Math.abs(a - env.spend(1000)) < 1e-9, `A 应拿 1/4，实际 ${a}`);
+  assert.ok(Math.abs(b - env.spend(3000)) < 1e-9, `B 应拿 3/4，实际 ${b}`);
 });
 
 fs.rmSync(tmpRoot, { recursive: true, force: true });

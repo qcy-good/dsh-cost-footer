@@ -41,8 +41,23 @@ window.__ModuleLoader__.load({
     const misses = new Map();
     /** key -> 上一次拿到记录的时刻，用来给旧行安排低频复查。 */
     const checkedAt = new Map();
-    /** 全局口径的当日累计（所有行共用同一份，随每次成功轮询刷新）。 */
-    let daily = { todayUsage: null, creditsToday: null, currency: 'CNY', showToday: true };
+    /**
+     * 当日累计按**渠道**分开缓存：key = provider（'' 表示未知）。
+     *
+     * 以前这里是全局一份 `daily`，于是页脚每一行都显示同一个数——原生 DeepSeek 的行
+     * 顶着 WorkBuddy 的钱（踩过：¥20.30 里 ¥17.91 是 workbuddy 的、¥2.20 是 global 的，
+     * 原生只有 ¥0.19）。一行一个口径，必须按 provider 分桶。
+     */
+    let daily = new Map();
+    function dailyOf(provider) {
+      const key = provider ? String(provider) : '';
+      let bucket = daily.get(key);
+      if (!bucket) {
+        bucket = { todayUsage: null, creditsToday: null, currency: 'CNY', showToday: true };
+        daily.set(key, bucket);
+      }
+      return bucket;
+    }
     let unreachable = 0;
     let pollTimer = 0;
     let reconcileTimer = 0;
@@ -59,9 +74,8 @@ window.__ModuleLoader__.load({
       const value = Number(amount);
       if (!Number.isFinite(value)) return '';
       const unit = !currency || currency === 'CNY' ? '¥' : currency + ' ';
-      // 角以下的小额保留更多位，避免显示成 ¥0.00。
-      const digits = value >= 0.1 ? 2 : value >= 0.001 ? 3 : 4;
-      return unit + value.toFixed(digits);
+      // 金额一律两位小数（用户 m01291：刚过 12 点「今日 ¥0.0000」位数太碎）。
+      return unit + value.toFixed(2);
     }
 
     function credits(value) {
@@ -77,21 +91,29 @@ window.__ModuleLoader__.load({
     /** 行自己的记录 + 全局当日累计 → 这一行要显示的记录。 */
     function viewOf(record) {
       if (!record) return null;
-      // 一行只用一个单位口径：有积分快照就整行积分，没有就整行金额。
+      // 一行只用一个单位口径：WorkBuddy 的轮次整行积分，其他渠道整行金额。
       // 混着写（本轮 ¥1.01 · 今日 274.35 积分）比缺一项更糟。
+      //
+      // 单位由**渠道**决定，不由「这一轮有没有量到积分」决定。
+      // 踩过（m12174）：WorkBuddy 轮次的积分差值那一拍没测到（`credits.turn` 为 null），
+      // 旧判定 `useCredits = providerIsWorkBuddy && Number.isFinite(credits.turn)` 就整行
+      // 退回人民币，页脚显示「本轮 ¥0.40 · 今日 ¥6.85」——用户看到的是**上游根本没按这个
+      // 口径收的钱**，比留白更误导。量不到就写「—」，那才是实话。
       const providerIsWorkBuddy = Boolean(record.credits && record.credits.available);
-      const useCredits = providerIsWorkBuddy && Number.isFinite(record.credits.turn);
-      // 当日累计是全局口径，正常情况下由每次成功轮询刷新；万一这一 tick 还没读到
+      const useCredits = providerIsWorkBuddy;
+      // 当日累计按这一行自己的渠道取：不同 provider 的钱不能混在一起显示。
+      const bucket = dailyOf(record.provider);
+      // 正常情况下由每次成功轮询刷新；万一这一 tick 还没读到
       // （刚启动、Host 刚重启），退回这一行自己那份，免得「今日」整段消失。
       const creditsToday =
-        Number.isFinite(daily.creditsToday) && daily.creditsToday !== null
-          ? daily.creditsToday
+        Number.isFinite(bucket.creditsToday) && bucket.creditsToday !== null
+          ? bucket.creditsToday
           : record.credits && Number.isFinite(record.credits.today)
             ? record.credits.today
             : null;
       const todayUsage =
-        Number.isFinite(daily.todayUsage) && daily.todayUsage !== null
-          ? daily.todayUsage
+        Number.isFinite(bucket.todayUsage) && bucket.todayUsage !== null
+          ? bucket.todayUsage
           : Number.isFinite(record.todayUsage)
             ? record.todayUsage
             : null;
@@ -106,25 +128,73 @@ window.__ModuleLoader__.load({
         creditsToday: useCredits ? creditsToday : null,
         useCredits,
         providerIsWorkBuddy,
+        /**
+         * 本区确认免费：上游对已作答的每一轮都明确回了 0 积分。
+         *
+         * 这种行显示「0.00 积分」会被读成「扣了但金额是零」，而事实是**没扣费**。
+         * 也不能退回人民币——那是拿本地价格表给一次没有计费的调用编金额
+         * （踩过：国际版 `turns=418 total=0`，页脚显示「本轮 ¥1.93 · 今日 ¥4.38」）。
+         */
+        free: useCredits && Boolean(record.credits && record.credits.free),
         todayUsage,
+        /**
+         * 老行口径：`sameDay=false` 表示这一轮不是今天的。此时不显示「今日」（那是
+         * 请求那一刻的今天累计，对昨天/更早的行是误导），改显示「当日」= 该轮所在日
+         * 截至该轮结束的累计（Host 的 dayUsage / credits.day）。
+         */
+        sameDay: record.sameDay !== false,
+        dayUsage: record.sameDay === false && Number.isFinite(record.dayUsage) ? record.dayUsage : null,
+        creditsDay:
+          record.sameDay === false && record.credits && Number.isFinite(record.credits.dayUsage)
+            ? record.credits.dayUsage
+            : null,
       };
     }
 
     function chipText(view) {
       const zh = isZh();
-      let text;
+      /**
+       * 拼成「· 本轮 0.05 积分 · 今日 1.20 积分」这种形式。
+       *
+       * 不写 `=`（用户 m01103：等号白占位置）；本轮在并发下可能是按 token 占比
+       * 分摊出来的估算值（见 estimateTurnCredits），但用户要的就是「这一轮/今天
+       * 到底花了多少」，直接给结论即可。
+       *
+       * 没有数据就**整项不写**，不写「—」：用户说「实在没有数据的那就不显示了呗」（m12956）。
+       * 留「—」会让人以为功能坏了，而少一项只是如实说明「这一项没测到」。
+       */
+      const parts = [];
+      /**
+       * 老行（不是今天的轮次）用「当日」：该轮所在日、截至该轮结束的累计。
+       *
+       * 「今日」是请求那一刻的今天累计，挂在昨天那行上就变成「昨日 · 今日 0.00」——
+       * 数字没错，是锚点错了（用户 m01390）。今天的行仍写「今日」。
+       */
+      const sameDay = view.sameDay !== false;
+      const dayLabel = sameDay ? (zh ? '今日' : 'today') : (zh ? '当日' : 'that day');
       // WorkBuddy 轮次：积分是上游按实际扣费给的数，倍率已在其中，本地不做任何换算。
       if (view.useCredits) {
-        text = '· ' + (zh ? '本轮' : 'this turn') + ' ' + credits(view.creditsTurn);
-        if (Number.isFinite(view.creditsToday)) {
-          text += ' · ' + (zh ? '今日' : 'today') + ' ' + credits(view.creditsToday);
+        if (view.free) {
+          // 免费区（上游明确回 0 积分）：写「免费」而不是「0.00 积分」，
+          // 后者会被读成「扣费成功但金额为零」。
+          parts.push((zh ? '本轮' : 'this turn') + ' ' + (zh ? '免费' : 'free'));
+        } else if (Number.isFinite(view.creditsTurn)) {
+          parts.push((zh ? '本轮' : 'this turn') + ' ' + credits(view.creditsTurn));
+        }
+        const creditsDayValue = sameDay ? view.creditsToday : view.creditsDay;
+        if (Number.isFinite(creditsDayValue)) {
+          parts.push(dayLabel + ' ' + credits(creditsDayValue));
         }
       } else {
-        text = '· ' + (zh ? '本轮' : 'this turn') + ' ' + money(view.amount, view.currency);
-        if (Number.isFinite(view.todayUsage)) {
-          text += ' · ' + (zh ? '今日' : 'today') + ' ' + money(view.todayUsage, view.currency);
+        if (Number.isFinite(view.amount)) {
+          parts.push((zh ? '本轮' : 'this turn') + ' ' + money(view.amount, view.currency));
+        }
+        const usageValue = sameDay ? view.todayUsage : view.dayUsage;
+        if (Number.isFinite(usageValue)) {
+          parts.push(dayLabel + ' ' + money(usageValue, view.currency));
         }
       }
+      let text = parts.length > 0 ? '· ' + parts.join(' · ') : '';
       // 模型名直接写在这一行上：一眼能看出这一轮是哪个模型/渠道算出来的。
       if (view.model) text += ' (' + String(view.model) + ')';
       return text;
@@ -137,9 +207,17 @@ window.__ModuleLoader__.load({
       if (Number.isFinite(view.tokens)) parts.push(view.tokens.toLocaleString() + ' tok');
       if (view.useCredits) {
         parts.push(
-          isZh()
-            ? '积分为 WorkBuddy 实际扣费；本轮为轮次内差值，今日为北京时间自然日累计（含子代理）'
-            : 'credits are WorkBuddy actual charges; turn = in-turn delta, today = Beijing calendar day (subagents included)',
+          view.free
+            ? isZh()
+              ? '本区免费：上游对每一轮都明确回了 0 积分（不是没测到）'
+              : 'free region: upstream reported 0 credits for every turn (measured, not missing)'
+            : !Number.isFinite(view.creditsTurn)
+              ? isZh()
+                ? '积分为 WorkBuddy 实际扣费；本轮差值这一拍没测到（上游计价晚一拍或插件中途挂载），故显示「—」'
+                : 'credits are WorkBuddy actual charges; this turn’s delta was not measured (upstream pricing lag or mid-turn mount), hence the dash'
+              : isZh()
+                ? '积分为 WorkBuddy 实际扣费；本轮为轮次内差值，今日为北京时间自然日累计（含子代理），历史行显示该轮所在日截至该轮的「当日」累计'
+                : 'credits are WorkBuddy actual charges; turn = in-turn delta, today = Beijing calendar day (subagents included); past rows show "that day" cumulative up to that turn',
         );
       } else if (view.providerIsWorkBuddy) {
         // 积分快照只活在 Host 进程内存里（freezeCredits 实测差值），会话日志只有 token
@@ -230,7 +308,7 @@ window.__ModuleLoader__.load({
         const size = getComputedStyle(anchor).fontSize;
         if (size && chip.style.fontSize !== size) chip.style.fontSize = size;
       }
-      // 始终收在行尾：用量 580K tok 22:17 · 本轮 ¥x · 今日 ¥y (model)
+      // 始终收在行尾：用量 580K tok 22:17 · 本轮 ¥x · 今日/当日 ¥y (model)
       if (anchor) {
         if (anchor.nextElementSibling !== chip) anchor.after(chip);
       } else if (!chip.isConnected) {
@@ -283,24 +361,34 @@ window.__ModuleLoader__.load({
       // credits.today 与这一行是不是 WorkBuddy 无关（Host 恒按全局口径返回），
       // 所以这里只看有没有数，不看 credits.available——那一项说的是「这一行能不能显示积分」。
       const creditsTodayRaw = data.credits ? data.credits.today : null;
-      daily = {
-        todayUsage:
-          typeof data.todayUsage === 'number' ? data.todayUsage : daily.todayUsage,
-        creditsToday:
-          typeof creditsTodayRaw === 'number' ? creditsTodayRaw : daily.creditsToday,
-        currency: data.currency || daily.currency || 'CNY',
-        showToday: data.showToday !== false,
-      };
+      const bucket = dailyOf(data.provider);
+      bucket.todayUsage =
+        typeof data.todayUsage === 'number' ? data.todayUsage : bucket.todayUsage;
+      bucket.creditsToday =
+        typeof creditsTodayRaw === 'number' ? creditsTodayRaw : bucket.creditsToday;
+      bucket.currency = data.currency || bucket.currency || 'CNY';
+      bucket.showToday = data.showToday !== false;
       const record = Number.isFinite(data.amount)
         ? {
             turn: data.turn,
             amount: data.amount,
             currency: data.currency,
             tokens: data.tokens,
-            model: data.model,
+            // 括号里显示产品名而不是内部路由 id：会话日志写的是 `deepseek-flash`，
+            // 照抄会让原生 DeepSeek 的行看起来像另一个模型（见 Host 的 modelDisplayName）。
+            model: data.modelName || data.model || null,
+            modelId: data.model || null,
             provider: data.provider,
             // 这一行自己的「今日」备份：全局值暂时读不到时用它顶上。
             todayUsage: typeof data.todayUsage === 'number' ? data.todayUsage : null,
+            /**
+             * 老行（不是今天的轮次）：`sameDay=false` 时改用「当日」口径。
+             *
+             * 这两个字段必须按记录走，不能进按渠道的 daily 桶：同一渠道的「当日」
+             * 因轮次而异（取决于该轮结束时刻），进桶就会一行显示另一行的当日。
+             */
+            sameDay: data.sameDay !== false,
+            dayUsage: typeof data.dayUsage === 'number' ? data.dayUsage : null,
             credits: data.credits && typeof data.credits === 'object' ? data.credits : null,
           }
         : null;

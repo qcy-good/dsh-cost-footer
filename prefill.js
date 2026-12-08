@@ -44,7 +44,7 @@ const SESSION_FILE = 'session.v4.jsonl.zstd';
 /**
  * 找出 sessionId 对应的日志文件。
  *
- * 目录形如 `sessions/--C-Users-...-default-workspace--/session-<uuid>/session.v4.jsonl.zstd`，
+ * 目录形如 `sessions/<cwd 转义成的目录名>/session-<uuid>/session.v4.jsonl.zstd`，
  * workspace 段由 cwd 推导，所以不能写死——逐个 workspace 目录试。
  */
 export function sessionFileOf(dshHome, sessionId) {
