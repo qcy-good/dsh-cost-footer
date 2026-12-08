@@ -28,10 +28,18 @@ const CREDITS_PERSIST_MS = 30000;
 /**
  * 每个 session 保留多少轮的结算记录、总共保留多少个 session。
  * 客户端会给可见会话里的**每一行**页脚都要一份自己的记录，所以不能只留最后一轮；
- * 只留内存即可：重启后老轮次没有记录，那一行就不显示角标（宁可留白也不编数）。
+ * 记录会镜像到 state.history 落盘，重启/重挂载后仍能按 session+turn 查回来。
  */
 const HISTORY_TURNS = 200;
 const HISTORY_SESSIONS = 40;
+/**
+ * 「本轮积分」记录的格式版本，写在每条记录的 `creditsVer` 上。
+ *
+ * 0.2.1 及以前的记录里，creditsTurn 是用「跨进程的累计基线」算的，可能是跨重启的荒谬差值
+ * （踩过：显示「本轮 70.41」）。带这个标记的才是「定格当时、本进程内实测的差值」，
+ * 换进程不会让它失效——所以升级后继续保留，不再清空。
+ */
+const CREDITS_VER = 2;
 const JSON_HEADERS = {
   'Content-Type': 'application/json; charset=utf-8',
   'Access-Control-Allow-Origin': '*',
@@ -62,6 +70,38 @@ function num(value, fallback) {
 
 function str(value, fallback) {
   return typeof value === 'string' && value ? value : fallback;
+}
+
+/** 这条结算记录里的积分值是否来自「定格当时本进程实测」（见 CREDITS_VER）。 */
+function hasCreditsVer(record) {
+  return Boolean(record) && num(record.creditsVer, 0) >= CREDITS_VER;
+}
+
+/**
+ * 把落盘的一条历史记录归一成内存形状；不合法（没有 session/turn/金额）返回 null。
+ *
+ * 积分值的取舍与 state.last 同口径：没有 CREDITS_VER 标记的记录，其 creditsTurn 是
+ * 老版本在「跨进程基线」上算的，可能是荒谬值（踩过：重启后某行显示「本轮 70.41」），
+ * 直接丢弃；带标记的是定格当时的真实差值，换进程也有效，必须保留——否则重启/升级后
+ * 每一行都变成「本轮 —」，把已经算出来的数丢掉。
+ */
+export function historyRecordOf(rec) {
+  if (!rec || typeof rec !== 'object') return null;
+  if (!str(rec.sessionId, '') || !Number.isFinite(num(rec.turn, null))) return null;
+  if (!Number.isFinite(rec.amount)) return null;
+  const creditsVer = num(rec.creditsVer, 0);
+  return {
+    sessionId: str(rec.sessionId, ''),
+    turn: num(rec.turn, null),
+    amount: rec.amount,
+    tokens: num(rec.tokens, null),
+    model: str(rec.model, null),
+    provider: str(rec.provider, null),
+    ts: num(rec.ts, null),
+    reason: str(rec.reason, null),
+    creditsTurn: creditsVer >= CREDITS_VER ? num(rec.creditsTurn, null) : null,
+    creditsVer,
+  };
 }
 
 function normalizePrices(raw) {
@@ -177,7 +217,7 @@ export function todayAfter(state, amount, ts) {
 }
 
 function emptyState() {
-  return { seq: 0, last: null, todayDay: '', todayAmount: 0, credits: null };
+  return { seq: 0, last: null, todayDay: '', todayAmount: 0, credits: null, history: [] };
 }
 
 /**
@@ -286,10 +326,18 @@ function loadState() {
           provider: str(raw.last.provider, null),
           ts: num(raw.last.ts, null),
           creditsTurn: num(raw.last.creditsTurn, null),
+          creditsVer: num(raw.last.creditsVer, 0),
         };
       }
       state.todayDay = str(raw.todayDay, '');
       state.todayAmount = num(raw.todayAmount, 0);
+      // 每轮结算的落盘历史：没有它，重启/重挂载之后所有旧行只能留白（「本轮 —」）。
+      if (Array.isArray(raw.history)) {
+        for (const rec of raw.history) {
+          const parsed = historyRecordOf(rec);
+          if (parsed) state.history.push(parsed);
+        }
+      }
       if (raw.credits && typeof raw.credits === 'object') {
         state.credits = {
           turn: num(raw.credits.turn, null),
@@ -341,8 +389,11 @@ export function apply(ctx, rawConfig) {
    * （踩过：页脚显示「本轮 70.41」这种荒谬值）。所以只在落盘的 `proc` 与本进程一致时恢复。
    */
   const sameProcState = Boolean(state.credits) && str(state.credits.proc, '') === proc;
-  // 落盘的「最后一轮」记录里也带着上一进程的积分：不能贴到这一行的页脚上。
-  if (!sameProcState && state.last) state.last.creditsTurn = null;
+  // 老版本（0.2.1 及以前）写盘的记录里 creditsTurn 是在「跨进程基线」上算出来的，可能是
+  // 荒谬值（踩过：重启后某行显示「本轮 70.41」）。本版本起每条记录都带 CREDITS_VER 标记，
+  // 带标记的是「定格当时本进程内测到的真实差值」，换进程也不会让它失效，必须保留——
+  // 否则重启后每一行都变成「本轮 —」，把已经算出来的数丢掉。
+  if (state.last && !hasCreditsVer(state.last)) state.last.creditsTurn = null;
   /**
    * 「本轮」也是这样：它是「本进程的累计 − 本进程某轮开头的累计」，换了进程就失去了
    * 比较对象。落盘的那个 turn 值（以及最后一轮记录上的 creditsTurn）只在同一进程里
@@ -437,10 +488,15 @@ export function apply(ctx, rawConfig) {
     credits.baseline = credits.total;
     if (record && isWorkBuddy(record.provider)) {
       record.creditsTurn = credits.turn;
+      record.creditsVer = CREDITS_VER;
       // 主会话的最后一轮要能立刻在页脚上看到正确数，不用等下一轮覆盖。
       if (state.last && state.last.sessionId === record.sessionId && state.last.turn === record.turn) {
         state.last.creditsTurn = record.creditsTurn;
+        state.last.creditsVer = record.creditsVer;
       }
+      // rememberRecord 在 freezeCredits 之前就拍了快照（那时本轮积分还没测出来），
+      // 这里必须重拍一次，否则落盘的历史里这一轮的 creditsTurn 永远是 null。
+      state.history = historySnapshot();
     }
     persistCredits();
     log('credits frozen', credits.turn, credits.total);
@@ -509,9 +565,42 @@ export function apply(ctx, rawConfig) {
   /**
    * 按 session 保存每一轮的结算记录：sessionId -> Map<turn, record>。
    * 客户端给可见会话里的每一行页脚都要「这一行自己的」记录，所以必须留历史而不只是最后一轮。
-   * 只留内存：重启后老轮次查不到，那一行就留白（宁可留白也不把别的一轮贴上去）。
+   * 同时镜像到 `state.history` 并落盘（见 loadState）：重启/重挂载后老轮次仍能查回来，
+   * 否则整屏旧行只能显示「本轮 —」。
    */
   const history = new Map();
+  for (const rec of state.history) {
+    let turns = history.get(rec.sessionId);
+    if (!turns) {
+      turns = new Map();
+      history.set(rec.sessionId, turns);
+    }
+    turns.set(rec.turn, rec);
+  }
+
+  /** 把内存历史压成落盘用的数组（每会话只保留最近 HISTORY_TURNS 轮，最多 HISTORY_SESSIONS 个会话）。 */
+  function historySnapshot() {
+    const out = [];
+    for (const turns of history.values()) {
+      for (const rec of turns.values()) {
+        out.push({
+          sessionId: rec.sessionId,
+          turn: rec.turn,
+          amount: rec.amount,
+          tokens: rec.tokens,
+          model: rec.model,
+          provider: rec.provider,
+          ts: rec.ts,
+          reason: rec.reason === undefined ? null : rec.reason,
+          creditsTurn: Number.isFinite(rec.creditsTurn) ? rec.creditsTurn : null,
+          creditsVer: num(rec.creditsVer, 0),
+        });
+      }
+    }
+    // 上限：避免状态文件无界增长（按时间取最近的）。
+    out.sort((a, b) => (b.ts || 0) - (a.ts || 0));
+    return out.slice(0, HISTORY_TURNS * 4);
+  }
 
   function rememberRecord(record) {
     let turns = history.get(record.sessionId);
@@ -527,6 +616,7 @@ export function apply(ctx, rawConfig) {
       if (oldest === undefined) break;
       history.delete(oldest);
     }
+    state.history = historySnapshot();
   }
 
   function recordFor(sessionId, turn) {
@@ -556,6 +646,8 @@ export function apply(ctx, rawConfig) {
       reason: (reason && reason.kind) || null,
       // 积分「本轮」只在主会话定格时才有值；子代理并入所属主轮，所以这里留空。
       creditsTurn: null,
+      // 版本标记：带它才说明 creditsTurn 是「本进程内实测」，可以跨重启保留。
+      creditsVer: CREDITS_VER,
     };
     rememberRecord(record);
     addToday(record.amount, record.ts);

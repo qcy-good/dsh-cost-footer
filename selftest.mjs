@@ -19,6 +19,7 @@ import {
   costOf,
   creditsTodayOf,
   creditsRollOf,
+  historyRecordOf,
   todayAfter,
 } from './index.js';
 
@@ -327,6 +328,39 @@ check('peakMultiplier 脏值回落', () => {
   assert.equal(normalizeConfig({ peakMultiplier: 3 }).peakMultiplier, 3);
   assert.equal(normalizeConfig({ peakMultiplier: 'x' }).peakMultiplier, 2);
   assert.equal(normalizeConfig({ peakMultiplier: NaN }).peakMultiplier, 2);
+});
+
+console.log('[7] 落盘历史（升级后旧轮次仍能显示）');
+check('带 CREDITS_VER 的历史记录：金额与积分都保留', () => {
+  const rec = historyRecordOf({
+    sessionId: 's1', turn: 12, amount: 0.034, tokens: 120000, model: 'm',
+    provider: 'workbuddy', ts: 1796700000000, reason: 'completed',
+    creditsTurn: 8.5, creditsVer: 2,
+  });
+  assert.equal(rec.amount, 0.034);
+  assert.equal(rec.turn, 12);
+  assert.equal(rec.creditsTurn, 8.5);
+  assert.equal(rec.creditsVer, 2);
+});
+check('老版本记录（无 CREDITS_VER）：金额留着，可疑积分丢弃', () => {
+  const rec = historyRecordOf({
+    sessionId: 's1', turn: 9, amount: 0.021, creditsTurn: 70.41,
+  });
+  assert.equal(rec.amount, 0.021);
+  assert.equal(rec.creditsTurn, null); // 跨进程基线上算出来的荒谬值，不显示
+  assert.equal(rec.creditsVer, 0);
+});
+check('缺 session / turn / 金额 的记录整条丢', () => {
+  assert.equal(historyRecordOf({ turn: 1, amount: 0.1 }), null);
+  assert.equal(historyRecordOf({ sessionId: 's', amount: 0.1 }), null);
+  assert.equal(historyRecordOf({ sessionId: 's', turn: 1 }), null);
+  assert.equal(historyRecordOf({ sessionId: 's', turn: 1, amount: NaN }), null);
+  assert.equal(historyRecordOf(null), null);
+  assert.equal(historyRecordOf('x'), null);
+});
+check('一条记录里金额为 0 也保留（真实存在的免费轮）', () => {
+  const rec = historyRecordOf({ sessionId: 's', turn: 3, amount: 0 });
+  assert.equal(rec.amount, 0);
 });
 
 console.log('');
