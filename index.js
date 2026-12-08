@@ -147,14 +147,19 @@ export function costOf(usage, model, cfg, ts) {
  * 这条口径踩过一次坑（把 today 挂在 useCredits 后面 → 普通轮次把它抹成 null），
  * 靠肉眼核路由输出没查出来，是断言能拦的那类错。
  *
- * live  = 进程内读数 { total, todayStart }（available 故意不参与判断）
+ * live  = 进程内读数 { total, todayStart, committed }（available 故意不参与判断）
  * saved = 落盘的上一次今日值 { day, today }
+ *
+ * committed 是「前几个上游进程今天已经计入的积分」。上游 turnCredits 是 workbuddy
+ * 插件进程内存里的累加器，DSH 一重启就从 0 重来；只算 total − todayStart 的话，
+ * 重启后「今日」会缩水成重启之后的那一小段（踩过：重启后显示 0.00）。
  */
 export function creditsTodayOf(live, saved, now) {
   // 用「最后一次读到的」累计就行：轮询偶发失败时 available 会翻成 false，但 total
   // 还留着上一次的真实读数，不该因为一次抖动就把「今日」抹掉。
   if (live && Number.isFinite(live.total) && Number.isFinite(live.todayStart)) {
-    const value = live.total - live.todayStart;
+    const committed = Number.isFinite(live.committed) ? live.committed : 0;
+    const value = committed + (live.total - live.todayStart);
     return value >= 0 ? value : null;
   }
   // Host 刚重启、还没读到第一笔：退回上次落盘的今日值（与今天的自然日相符时）。
@@ -173,6 +178,96 @@ export function todayAfter(state, amount, ts) {
 
 function emptyState() {
   return { seq: 0, last: null, todayDay: '', todayAmount: 0, credits: null };
+}
+
+/**
+ * 本 Host 进程的标识：`pid-进程启动时刻`。
+ *
+ * 两个部分在同一个进程内都不变，所以插件在同一个 Host 里被重挂载时标识不变（重挂载
+ * 不会清空上游累加器，若换了标识就会把已经计过的一段再计一遍）；换了进程则至少 pid
+ * 或启动时刻有一个不同。不用随机数：随机数在每次 apply 时都会变，等于把重挂载误判成
+ * 重启。
+ */
+function hostProcId() {
+  const started = Math.round(Date.now() - process.uptime() * 1000);
+  return `${process.pid}-${started}`;
+}
+
+/**
+ * 由「这一次读到的上游累计」推出新的今日基线，纯函数，不碰任何外部状态。
+ *
+ * 上游 turnCredits 活在 workbuddy 插件进程内存里，DSH 一重启就从 0 重来，所以「今日」
+ * 不能只用 total − todayStart：那样每次重启都会把当天已经花掉的那一段抹掉。判断
+ * 「换过进程」靠 `proc`（见 hostProcId，随状态落盘），不靠猜累计有没有回落——回落也
+ * 可能只是一次读数抖动，那样会凭空吞掉一截今日。
+ *
+ * 规则：
+ *   1. 跨日 → 基线归到当前累计、committed 清零（累计在进程内连续，换日只因过零点）。
+ *   2. 换了 Host 进程 → 上游累加器随进程归零，把上一个进程当天计过的
+ *      total − todayStart 并入 committed，基线取 0。旧状态文件没有 `proc` 时分不清
+ *      「重启」与「重挂载」，退一步按累计有没有回落猜（见下面的注释）。
+ *   3. 同进程、累计回落 → 只是读数抖动或换账号，保守重设基线，不并入今日。
+ *
+ * 返回 { day, todayStart, committed, seen, proc }，seen 是本次读数，用于下次判回落。
+ */
+export function creditsRollOf(live, saved, now) {
+  if (!live || !Number.isFinite(live.total)) return null;
+  const day = beijingParts(now).day;
+  const total = live.total;
+  const proc = str(live.proc, '');
+  const committed = Number.isFinite(live.committed) ? live.committed : 0;
+  const next = {
+    day,
+    todayStart: Number.isFinite(live.todayStart) ? live.todayStart : null,
+    committed,
+    seen: total,
+    proc,
+  };
+  // 1. 跨日：今日归零，committed 与回落基准一起清空。
+  if (live.day !== day) {
+    next.todayStart = total;
+    next.committed = 0;
+    return next;
+  }
+  // 2. 换了一个 Host 进程：上游累加器就活在 Host 进程里（workbuddy 是 Host 插件），所以
+  //    换了进程必然意味着它从 0 重来了——此时把上一个进程当天计过的那一段并入
+  //    committed，基线归零。
+  //    旧状态文件没有 `proc`（升级上来的第一次加载）分不清是「重启」还是「只是重挂载」：
+  //    按累计有没有回落猜——回落说明上游重来了；没回落就当作同一进程沿用基线，因为把
+  //    已经计过的一段再加一遍会让今日翻倍，比少算更糟。
+  const sameProc = Boolean(saved) && Boolean(proc) && str(saved.proc, '') === proc;
+  if (saved && !sameProc) {
+    const prevTotal = num(saved.total, null);
+    const prevStart = num(saved.todayStart, null);
+    const legacy = !str(saved.proc, '');
+    const restarted = !legacy || (Number.isFinite(prevTotal) && total < prevTotal);
+    if (restarted) {
+      if (saved.day === day) {
+        const segment = Number.isFinite(prevTotal)
+          ? prevTotal - (Number.isFinite(prevStart) ? prevStart : 0)
+          : 0;
+        if (segment > 0) next.committed = committed + segment;
+      }
+      next.todayStart = 0;
+    } else if (Number.isFinite(prevStart)) {
+      next.todayStart = prevStart;
+    } else if (!Number.isFinite(next.todayStart)) {
+      next.todayStart = total;
+    }
+    return next;
+  }
+  // 3. 同进程的第一次读数（重挂载：累计没断，沿用落盘基线）。
+  if (!Number.isFinite(live.seen)) {
+    if (!Number.isFinite(next.todayStart)) next.todayStart = total;
+    return next;
+  }
+  // 4. 同进程但累计回落：读数抖动或换账号，保守重设基线，可疑的一段不并入今日。
+  if (total < live.seen) {
+    next.todayStart = total;
+    return next;
+  }
+  if (!Number.isFinite(next.todayStart)) next.todayStart = total;
+  return next;
 }
 
 function loadState() {
@@ -203,6 +298,11 @@ function loadState() {
           baseline: num(raw.credits.baseline, null),
           day: str(raw.credits.day, ''),
           todayStart: num(raw.credits.todayStart, null),
+          // 今日在「已结束的上游进程」里计过的部分，跨重启累加。
+          committed: num(raw.credits.committed, 0),
+          seen: num(raw.credits.seen, null),
+          // 写这条状态时的 Host 进程标识（见 hostProcId），用来判断累计是否换了进程。
+          proc: str(raw.credits.proc, ''),
           today: num(raw.credits.today, null),
         };
       }
@@ -234,15 +334,43 @@ export function apply(ctx, rawConfig) {
    * 只存在于本机 Host 进程内存里：重启即归零、按 region 而不是按 session 统计，
    * 子代理的消耗也记在同一个累加器里。所以「本轮」只能在 turn/end 时取两次读数的差。
    */
+  const proc = hostProcId();
+  /**
+   * 基线只在**同一个 Host 进程**里才有意义：它记的是「本进程的累计读到过多少」。
+   * 换进程后上游累计从 0 重来，把旧进程的基线搬过来只会算出负数或一个跨进程的大数
+   * （踩过：页脚显示「本轮 70.41」这种荒谬值）。所以只在落盘的 `proc` 与本进程一致时恢复。
+   */
+  const sameProcState = Boolean(state.credits) && str(state.credits.proc, '') === proc;
+  // 落盘的「最后一轮」记录里也带着上一进程的积分：不能贴到这一行的页脚上。
+  if (!sameProcState && state.last) state.last.creditsTurn = null;
+  /**
+   * 「本轮」也是这样：它是「本进程的累计 − 本进程某轮开头的累计」，换了进程就失去了
+   * 比较对象。落盘的那个 turn 值（以及最后一轮记录上的 creditsTurn）只在同一进程里
+   * 才可信，否则页脚会一直贴着一个跨进程的旧数（踩过：重启后某行显示「本轮 70.41」）。
+   */
   const credits = {
     available: false,
     total: null,
-    baseline: state.credits && Number.isFinite(state.credits.baseline) ? state.credits.baseline : null,
-    turn: state.credits ? state.credits.turn : null,
+    baseline: sameProcState && Number.isFinite(state.credits.baseline) ? state.credits.baseline : null,
+    turn: sameProcState && state.credits ? state.credits.turn : null,
     last: null,
     // 「今日积分」的当日基线：北京时间自然日内第一次读到的上游累计，落盘保留。
     day: state.credits ? state.credits.day : '',
-    todayStart: state.credits && Number.isFinite(state.credits.todayStart) ? state.credits.todayStart : null,
+    todayStart:
+      state.credits && Number.isFinite(state.credits.todayStart) ? state.credits.todayStart : null,
+    /**
+     * 上游累计在本日「已经结束的进程」里计过的总数。
+     *
+     * 上游 turnCredits 只活在 workbuddy 进程内存里，重启归零。重启后 total 从 0 爬升，
+     * 若仍用 total − todayStart 当今日，今日就被砍成重启后的那一小截。所以每次发现
+     * 换了进程，就把上一个进程当天的 total − todayStart 累进这里，
+     * 今日 = committed + (total − todayStart)。
+     */
+    committed: state.credits && Number.isFinite(state.credits.committed) ? state.credits.committed : 0,
+    /** 上一次读到的上游累计，只用来判断「这次是不是回落了」。 */
+    seen: state.credits && Number.isFinite(state.credits.seen) ? state.credits.seen : null,
+    /** 本 Host 进程的标识；与落盘的值不同即判定上游累加器换了进程。 */
+    proc,
     error: '',
     origin: '',
   };
@@ -343,6 +471,9 @@ export function apply(ctx, rawConfig) {
       baseline: credits.baseline,
       day: credits.day,
       todayStart: credits.todayStart,
+      committed: credits.committed,
+      seen: credits.seen,
+      proc: credits.proc,
       today: creditsToday(),
     };
     saveState(state);
@@ -355,15 +486,14 @@ export function apply(ctx, rawConfig) {
    */
   function rollCreditsDay() {
     if (!credits.available || !Number.isFinite(credits.total)) return false;
-    const day = beijingParts(Date.now()).day;
-    const stale =
-      credits.day !== day ||
-      !Number.isFinite(credits.todayStart) ||
-      credits.total < credits.todayStart;
-    if (!stale) return false;
-    credits.day = day;
-    credits.todayStart = credits.total;
-    return true;
+    const before = credits.day + '|' + credits.todayStart + '|' + credits.committed;
+    const next = creditsRollOf(credits, state.credits, Date.now());
+    if (!next) return false;
+    credits.day = next.day;
+    credits.todayStart = next.todayStart;
+    credits.committed = next.committed;
+    credits.seen = next.seen;
+    return before !== credits.day + '|' + credits.todayStart + '|' + credits.committed;
   }
 
   function creditsToday() {
@@ -534,7 +664,8 @@ export function apply(ctx, rawConfig) {
         available: useCredits,
         // 本轮 = turn/start 基线到 turn/end 累计的差，只属于这一行自己的记录。
         turn: useCredits ? creditsTurn : null,
-        // 今日 = 当前上游累计 − 北京时间当日首次读数；与人民币「今日」同口径。
+        // 今日 = 已结束进程计过的部分 + (当前上游累计 − 北京时间当日首次读数)。
+        // 上游累计重启归零，所以不能只算后一项，否则重启后今日会缩水。
         // 这是全局口径，与该行是不是 WorkBuddy 轮次无关：否则普通轮次一问就把今日抹成 null。
         // 不在这里看 credits.available——读空的兜底在 creditsToday() 里做。
         today: cfg.showToday ? creditsToday() : null,
@@ -545,6 +676,7 @@ export function apply(ctx, rawConfig) {
         total: credits.total,
         baseline: credits.baseline,
         todayStart: credits.todayStart,
+        committed: credits.committed,
         day: credits.day,
         origin: credits.origin,
       },

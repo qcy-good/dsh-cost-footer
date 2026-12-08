@@ -18,6 +18,7 @@ import {
   isPeak,
   costOf,
   creditsTodayOf,
+  creditsRollOf,
   todayAfter,
 } from './index.js';
 
@@ -171,6 +172,124 @@ check('落盘值隔天不用（避免拿昨天的今日数）', () => {
 });
 check('什么都没有时是 null，不是 0', () => {
   assert.equal(creditsTodayOf(null, null, bj(2026, 12, 7, 10, 0)), null);
+});
+check('committed 并入今日：重启前那段不能丢', () => {
+  // 重启前那个进程今天已经计了 45.5，重启后新进程从 3.0 涨到 7.0。
+  const live = { total: 7.0, todayStart: 3.0, committed: 45.5 };
+  close(creditsTodayOf(live, null, bj(2026, 12, 7, 10, 0)), 49.5);
+});
+check('没有 committed 字段时当 0（旧状态文件兼容）', () => {
+  close(creditsTodayOf({ total: 110, todayStart: 100 }, null, bj(2026, 12, 7, 10, 0)), 10);
+});
+check('committed 是脏值时当 0，不产出 NaN', () => {
+  close(creditsTodayOf({ total: 110, todayStart: 100, committed: 'x' }, null, bj(2026, 12, 7, 10, 0)), 10);
+});
+
+console.log('[4b] 重启后的今日基线（creditsRollOf，纯函数）');
+const DAY7 = bj(2026, 12, 7, 10, 0);
+const P1 = '111-1000';
+const P2 = '222-2000';
+check('跨日：基线归到当前累计，committed 清零', () => {
+  const next = creditsRollOf(
+    { day: '2026-12-06', total: 40, todayStart: 10, committed: 88, seen: 40, proc: P1 },
+    { day: '2026-12-06', total: 40, todayStart: 10, committed: 88, proc: P1 },
+    DAY7,
+  );
+  assert.equal(next.day, '2026-12-07');
+  assert.equal(next.todayStart, 40);
+  assert.equal(next.committed, 0);
+  assert.equal(next.seen, 40);
+});
+check('换了进程：上一个进程当天计过的一段并入 committed，基线归零', () => {
+  // 上一个进程把累计推到 30、当天从 5 起算（计了 25）；重启后新进程只读到 3。
+  const next = creditsRollOf(
+    { day: '2026-12-07', total: 3, todayStart: 5, committed: 10, seen: null, proc: P2 },
+    { day: '2026-12-07', total: 30, todayStart: 5, committed: 10, proc: P1 },
+    DAY7,
+  );
+  assert.equal(next.committed, 35); // 10 + (30 - 5)
+  assert.equal(next.todayStart, 0);
+  assert.equal(next.seen, 3);
+});
+check('换了进程且跨了日：上一段不并入（那一段属于昨天）', () => {
+  const next = creditsRollOf(
+    { day: '2026-12-07', total: 3, todayStart: null, committed: 0, seen: null, proc: P2 },
+    { day: '2026-12-06', total: 30, todayStart: 5, committed: 10, proc: P1 },
+    DAY7,
+  );
+  assert.equal(next.committed, 0);
+  assert.equal(next.todayStart, 0);
+});
+check('同一进程重挂载：累计没断，沿用落盘基线', () => {
+  const next = creditsRollOf(
+    { day: '2026-12-07', total: 30, todayStart: 5, committed: 0, seen: null, proc: P1 },
+    { day: '2026-12-07', total: 30, todayStart: 5, committed: 0, proc: P1 },
+    DAY7,
+  );
+  assert.equal(next.committed, 0);
+  assert.equal(next.todayStart, 5);
+});
+check('同进程累计回落 = 读数抖动：保守重设基线，不并入今日', () => {
+  const next = creditsRollOf(
+    { day: '2026-12-07', total: 2, todayStart: 5, committed: 7, seen: 30, proc: P1 },
+    null,
+    DAY7,
+  );
+  assert.equal(next.committed, 7);
+  assert.equal(next.todayStart, 2);
+  assert.equal(next.seen, 2);
+});
+check('换过进程后，今日 = committed + 本进程增量（不缩水）', () => {
+  const rolled = creditsRollOf(
+    { day: '2026-12-07', total: 2, todayStart: 5, committed: 0, seen: 30, proc: P2 },
+    { day: '2026-12-07', total: 30, todayStart: 5, committed: 0, proc: P1 },
+    DAY7,
+  );
+  assert.equal(rolled.committed, 25); // 30 - 5
+  // 新进程又花到 9：今日应当是 25 + (9 - 0) = 34，而不是只剩 9 或 7。
+  close(creditsTodayOf({ total: 9, todayStart: rolled.todayStart, committed: rolled.committed }, null, DAY7), 34);
+});
+check('正常增长不动任何基线', () => {
+  const next = creditsRollOf(
+    { day: '2026-12-07', total: 30, todayStart: 5, committed: 7, seen: 28, proc: P1 },
+    null,
+    DAY7,
+  );
+  assert.equal(next.committed, 7);
+  assert.equal(next.todayStart, 5);
+  assert.equal(next.seen, 30);
+});
+check('没有读数时返回 null（不伪造基线）', () => {
+  assert.equal(creditsRollOf(null, null, DAY7), null);
+  assert.equal(creditsRollOf({ total: null }, null, DAY7), null);
+});
+check('旧状态文件没有 proc：当作换进程，保住已经计过的一段', () => {
+  const next = creditsRollOf(
+    { day: '2026-12-07', total: 12, todayStart: 0, committed: 0, seen: null, proc: P1 },
+    { day: '2026-12-07', total: 40, todayStart: 10, committed: 0 },
+    DAY7,
+  );
+  assert.equal(next.committed, 30); // 40 - 10
+  assert.equal(next.todayStart, 0);
+  assert.equal(next.seen, 12);
+});
+check('旧状态文件没有 proc 且累计没回落：当作重挂载，不重复计入', () => {
+  // 升级到带 proc 的版本后第一次加载：上游还在同一个进程里跑，累计已经涨过落盘值，
+  // 若按「换进程」处理会把 40 - 10 再计一遍，今日直接翻倍。
+  const next = creditsRollOf(
+    { day: '2026-12-07', total: 46, todayStart: 10, committed: 0, seen: null, proc: P1 },
+    { day: '2026-12-07', total: 40, todayStart: 10, committed: 0 },
+    DAY7,
+  );
+  assert.equal(next.committed, 0);
+  assert.equal(next.todayStart, 10); // 沿用落盘基线 → 今日 = 46 - 10 = 36
+  assert.equal(next.seen, 46);
+});
+check('旧状态文件没有 committed/seen/proc 也能起来', () => {
+  const next = creditsRollOf({ day: '2026-12-07', total: 12, todayStart: 0, proc: P1 }, null, DAY7);
+  assert.equal(next.committed, 0);
+  assert.equal(next.todayStart, 0);
+  assert.equal(next.seen, 12);
 });
 
 console.log('[5] 人民币今日累计与日界');
