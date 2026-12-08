@@ -12,6 +12,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { scanSession, sessionFileOf } from './prefill.js';
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
 const STATE_FILE = path.join(DSH_HOME, '.turn-cost-footer.json');
@@ -39,7 +40,17 @@ const HISTORY_SESSIONS = 40;
  * （踩过：显示「本轮 70.41」）。带这个标记的才是「定格当时、本进程内实测的差值」，
  * 换进程不会让它失效——所以升级后继续保留，不再清空。
  */
-const CREDITS_VER = 2;
+export const CREDITS_VER = 2;
+/**
+ * 会话日志回填的缓存窗口。
+ *
+ * 只在「客户端问到的某一行，Host 手上没有记录」时才去扫那个会话的日志（见 prefill.js），
+ * 扫到的结果按会话缓存：客户端一次滚出十几行只会触发一到两次扫描，而不是每行一次。
+ * 窗口内再问同一会话直接命中缓存；过期后允许重扫，用于接手「插件挂载之后才结束」的轮次。
+ */
+const BACKFILL_TTL_MS = 60000;
+/** 同时最多扫几个会话的日志，避免一次滚屏把磁盘 IO 打满。 */
+const BACKFILL_CONCURRENCY = 1;
 const JSON_HEADERS = {
   'Content-Type': 'application/json; charset=utf-8',
   'Access-Control-Allow-Origin': '*',
@@ -61,6 +72,11 @@ export const DEFAULT_CONFIG = {
     default: { cacheHit: 0.02, cacheMiss: 1, output: 4 },
     'deepseek-v4-pro': { cacheHit: 0.15, cacheMiss: 4.5, output: 13.5 },
   },
+  /**
+   * 插件没亲眼看到的轮次（挂载前、重启/升级前）从会话日志回填。
+   * 关掉它这些行就退回「本轮 —」，所以默认开。
+   */
+  backfill: true,
   debug: false,
 };
 
@@ -85,6 +101,22 @@ function hasCreditsVer(record) {
  * 直接丢弃；带标记的是定格当时的真实差值，换进程也有效，必须保留——否则重启/升级后
  * 每一行都变成「本轮 —」，把已经算出来的数丢掉。
  */
+/**
+ * 残段标记的三态语义（`partial`）：
+ *   true  —— 已知是残段（该轮起跑时插件不在场，只记到尾巴），等待回填抬成全量；
+ *   false —— 已核实：金额就是该轮全量，别再为它扫日志；
+ *   null  —— 未核实：老状态文件里没有这个字段（升级前的记录），必须核一次才知道。
+ *
+ * 为什么需要第三态：0.2.2 及更早落盘的记录一律没有 `partial`，其中 turn 68 就是残段
+ * （0.0168 对日志全量 1.4368）。若把「缺字段」当 false，恰恰是最该修的历史行永远抬不动——
+ * 正是用户 m06933 说的「一更新全没了」。所以缺字段按 null 处理，由回填核一次再定型。
+ */
+export function truthOfPartial(value) {
+  if (value === true) return true;
+  if (value === false) return false;
+  return null;
+}
+
 export function historyRecordOf(rec) {
   if (!rec || typeof rec !== 'object') return null;
   if (!str(rec.sessionId, '') || !Number.isFinite(num(rec.turn, null))) return null;
@@ -101,6 +133,36 @@ export function historyRecordOf(rec) {
     reason: str(rec.reason, null),
     creditsTurn: creditsVer >= CREDITS_VER ? num(rec.creditsTurn, null) : null,
     creditsVer,
+    // 残段标记也要落盘（三态见上）：重启后若只剩这条残段，仍要能被回填抬成全量。
+    partial: truthOfPartial(rec.partial),
+  };
+}
+
+/**
+ * 回填对「本机已有记录」的处理：把残段抬成全量，或返回 null 表示不动它。
+ *
+ * 为什么需要：日志是同一轮的全量重算，只会更全不会更少；而插件中途挂载/重启时，
+ * 该轮只记到末尾几步（踩过 turn 68：实时 0.0168 对日志全量 1.4368，差 85 倍）。
+ * 所以「日志更大」就是补差的正当理由。严格用 `>`，抬过一次后金额相等便不再抬（幂等）。
+ *
+ * 残段里哪怕带积分也是按残段算的，宁可留空也不要错值，所以 creditsTurn 一律清空。
+ * 金额相等或更小一律不动：已有记录多半来自实时口径，带积分、比日志齐全。
+ */
+export function raisedRecordOf(known, rec) {
+  if (!known || !rec) return null;
+  if (!Number.isFinite(rec.amount) || !Number.isFinite(known.amount)) return null;
+  if (!(rec.amount > known.amount)) return null;
+  return {
+    ...known,
+    amount: rec.amount,
+    tokens: num(rec.tokens, known.tokens),
+    model: str(rec.model, null) || known.model,
+    provider: str(rec.provider, null) || known.provider,
+    ts: num(rec.ts, known.ts),
+    creditsTurn: null,
+    creditsVer: CREDITS_VER,
+    // 抬过之后金额就是该轮日志的全量（只抬 ended 的轮次），不再是残段。
+    partial: false,
   };
 }
 
@@ -139,6 +201,7 @@ export function normalizeConfig(raw) {
     peakMultiplier: num(src.peakMultiplier, DEFAULT_CONFIG.peakMultiplier),
     weekendValley: src.weekendValley !== false,
     prices: normalizePrices(src.prices),
+    backfill: src.backfill !== false,
     debug: src.debug === true,
   };
 }
@@ -214,6 +277,34 @@ export function todayAfter(state, amount, ts) {
   const day = beijingParts(ts).day;
   if (state.todayDay !== day) return { todayDay: day, todayAmount: amount };
   return { todayDay: day, todayAmount: num(state.todayAmount, 0) + amount };
+}
+
+/**
+ * 人民币「今日累计」：把当天所有轮次记录的金额求和（以每条记录自己的 `ts` 归到北京日）。
+ *
+ * 为什么不再用增量累加器（`todayAfter`）：它只在「实时定格一轮」时被调用，
+ * 而 `runBackfill` 从会话日志补回来的轮次（插件挂载前就已结束的那些，以及
+ * 残段被抬成全量时的新金额）根本不经过它。实测 2026-12-08 当天 9 轮里 8 轮来自回填，
+ * 累加器只剩最后一轮的 ¥4.876，真实是 ¥11.195——少算近 6 元。这正是用户
+ * m06933 那条原则的变种：数字看着在，其实少了。
+ *
+ * 改成从 history 派生之后：回填新轮、残段抬全量，今日都自动跟着变；而且重复调用
+ * 不累加，天然幂等，不会因为重挂载或重新扫日志把同一轮算两遍。
+ *
+ * 有界性：history 本身有上限（每会话 HISTORY_TURNS 轮，落盘快照 HISTORY_TURNS*4 条），
+ * 所以这里不会无界遍历。
+ */
+export function todayFromHistory(records, now) {
+  const day = beijingParts(now).day;
+  let sum = 0;
+  for (const rec of records || []) {
+    if (!rec || !Number.isFinite(rec.amount)) continue;
+    // 没有 ts 的记录无法归日，宁可不算也不猜成「今天」。
+    if (!Number.isFinite(rec.ts)) continue;
+    if (beijingParts(rec.ts).day !== day) continue;
+    sum += rec.amount;
+  }
+  return sum;
 }
 
 function emptyState() {
@@ -327,6 +418,10 @@ function loadState() {
           ts: num(raw.last.ts, null),
           creditsTurn: num(raw.last.creditsTurn, null),
           creditsVer: num(raw.last.creditsVer, 0),
+          // 残段标记要一起读回来（三态，缺字段按 null=未核实）：
+          // 重启后若 state.last 恰好是残段，recordFor 会把它当这一行的记录返回，
+          // 靠这个标记才能继续触发出「抬成全量」。
+          partial: truthOfPartial(raw.last.partial),
         };
       }
       state.todayDay = str(raw.todayDay, '');
@@ -375,6 +470,14 @@ export function apply(ctx, rawConfig) {
   const state = loadState();
   /** sessionId -> in-progress Turn aggregate */
   const aggs = new Map();
+  /**
+   * 见过 `turn/start` 的轮次（key = `${sessionId}#${turn}`）。
+   *
+   * 用它把「全程都在场，记的是全量」与「中途才挂载，记的是残段」分开：
+   * 插件中途挂载时订阅不到该轮的早先步数，定格出来的金额只是尾巴（turn 68：0.0168 vs 全量 1.4368）。
+   * 没进这个集合的轮次一律标 `partial`，回填据此去日志抬成全量（见 finalizeTurn / raisedRecordOf）。
+   */
+  const starts = new Set();
   /** Subagent sessions: their Turns are real spend but must never drive the visible footer. */
   const subagentSessions = new Set();
   /**
@@ -563,6 +666,34 @@ export function apply(ctx, rawConfig) {
   }
 
   /**
+   * 今日人民币：从内存 history 派生求和，而不是读 `state.todayAmount`。
+   *
+   * `state.todayAmount` 仍然照写（addToday 保留）：老版本状态文件里有这个字段，
+   * 留着才不会在回滚版本时读到一个空值；但它已经不是展示口径了。
+   */
+  function currentTodayAmount() {
+    const records = [];
+    const seenKeys = new Set();
+    for (const turns of history.values()) {
+      for (const rec of turns.values()) {
+        // 按 session+turn 去重：state.last 常常就是 history 里的同一条记录，
+        // 直接拼进去会把刚结束的那一轮算两遍。
+        const key = rec.sessionId + '#' + rec.turn;
+        if (seenKeys.has(key)) continue;
+        seenKeys.add(key);
+        records.push(rec);
+      }
+    }
+    // state.last 可能还没进 history（子代理轮次刻意不写 history），补进去；
+    // 已在 history 里的由上面的去重挡住。
+    if (state.last) {
+      const key = state.last.sessionId + '#' + state.last.turn;
+      if (!seenKeys.has(key)) records.push(state.last);
+    }
+    return todayFromHistory(records, Date.now());
+  }
+
+  /**
    * 按 session 保存每一轮的结算记录：sessionId -> Map<turn, record>。
    * 客户端给可见会话里的每一行页脚都要「这一行自己的」记录，所以必须留历史而不只是最后一轮。
    * 同时镜像到 `state.history` 并落盘（见 loadState）：重启/重挂载后老轮次仍能查回来，
@@ -594,6 +725,9 @@ export function apply(ctx, rawConfig) {
           reason: rec.reason === undefined ? null : rec.reason,
           creditsTurn: Number.isFinite(rec.creditsTurn) ? rec.creditsTurn : null,
           creditsVer: num(rec.creditsVer, 0),
+          // 三态落盘：true/false 定型，null（未核实）也要原样写回，
+          // 否则「老记录待核实」这条线索一样在重启后丢失。
+          partial: truthOfPartial(rec.partial),
         });
       }
     }
@@ -631,10 +765,177 @@ export function apply(ctx, rawConfig) {
     return null;
   }
 
+  /**
+   * 会话日志回填（见 prefill.js）。
+   *
+   * 为什么需要它：实时口径靠订阅 `session/event`，只看得到「插件挂载之后」的用量。
+   * 一轮跑到一半挂载、或重启/升级之后，该轮早先的步数全都看不到——踩过 turn 68
+   * 插件只记到末尾 4 步（0.0168），日志全量 1.4368，差 85 倍。用户的判断标准
+   * （m06933）是「升级后历史必须继续显示」，所以这些行必须从日志补回来。
+   *
+   * 三条边界，都不能越：
+   *  1. **只补，不覆盖**：日志里没有积分字段（`assistant/message` 的 usage 只有 token），
+   *     实时测到的 `creditsTurn` 只能来自实时口径，回填的记录里 creditsTurn 留 null，
+   *     由 CREDITS_VER 保证重启后不会被误清。
+   *  2. **只补已结束的轮次**：正在跑的那一轮让实时口径记，抢着写会把半截数字定格。
+   *  3. **按需触发**：客户端问哪一行才扫哪个会话，扫到的整场结果按会话缓存
+   *     BACKFILL_TTL_MS，滚屏时十几行也只扫一两次。
+   */
+  const backfills = new Map();
+
+  /** 该会话是否「扫过至少一次且当前不在扫」：用来把 pending 和「确实没有」分开。 */
+  function backfillSettled(sessionId) {
+    const entry = backfills.get(sessionId);
+    return Boolean(entry) && entry.done === true && !entry.running;
+  }
+
+  /**
+   * 扫一个会话的日志，把已结束的轮次补进 history。
+   *
+   * 两种动作：
+   *  - **补缺**：本机完全没有该轮记录 → 直接新增。
+   *  - **抬残段**：本机有记录、但金额明显小于日志全量 → 把金额改成全量。
+   *    插件中途挂载/重启时，该轮只记到末尾几步（turn 68：0.0168 vs 1.4368）。
+   *    严格用 `>` 判断，所以抬过一次之后金额相等，不会再抬（幂等）。
+   */
+  async function runBackfill(sessionId) {
+    const file = sessionFileOf(DSH_HOME, sessionId);
+    if (!file) return null;
+    let scan;
+    try {
+      scan = await scanSession(file, (usage, model, ts) => costOf(usage, model, cfg, ts));
+    } catch (error) {
+      log('backfill failed', sessionId, String((error && error.message) || error));
+      return null;
+    }
+    // 子代理会话不参与：它们的消耗由上游积分统一计入所属主轮，实时口径也不单独展示。
+    if (scan.subagent) return { added: 0, total: 0 };
+    let added = 0;
+    let raised = 0;
+    let cleared = 0;
+    for (const [turn, rec] of scan.records) {
+      if (!rec.ended) continue;
+      if (!Number.isFinite(rec.amount)) continue;
+      const known = recordFor(sessionId, turn);
+      if (known) {
+        const raisedRecord = raisedRecordOf(known, rec);
+        if (!raisedRecord) {
+          // 扫过日志、金额也没更大：说明本机这条不是残段（或日志恰好缺这一段）。
+          // 必须把 partial 定型为 false（true 和 null 都要定），否则每次轮询都会再排一次扫描
+          // ——TTL 只是限速，不是终止，这一行会永远每秒举手。
+          if (known.partial !== false) {
+            // 不原地改 known：它可能是 state.last（重启后兜底那一条），改它进不了 history，
+            // historySnapshot() 抓不到。统一走 insertRecord 复制一份定型后的记录。
+            const settled = { ...known, partial: false };
+            insertRecord(settled);
+            if (state.last && state.last.sessionId === sessionId && state.last.turn === turn) {
+              state.last = settled;
+            }
+            cleared += 1;
+          }
+          continue;
+        }
+        // 刻意不调 addToday 补差额：「今日」是人民币实时口径，只统计本机观测到的；
+        // 而且当天若已归零，todayAfter 会把差额当成「当天第一笔」覆盖整个累计
+        // （见 index.js:230-233），那是比少算更糟的错误值。宁可今日少算这段。
+        //
+        // 不原地改 known：recordFor 可能返回的是 state.last（重启后兜底那一条），
+        // 改它不会进 history，historySnapshot() 抓不到，落盘后就白改了。
+        insertRecord(raisedRecord);
+        if (state.last && state.last.sessionId === sessionId && state.last.turn === turn) {
+          state.last = raisedRecord;
+        }
+        raised += 1;
+        continue;
+      }
+      const record = {
+        sessionId,
+        turn,
+        amount: rec.amount,
+        tokens: rec.tokens,
+        model: rec.model,
+        provider: rec.provider,
+        ts: rec.ts,
+        reason: null,
+        // 日志里没有积分读数，如实留空；不编 0，也不冒充实测值。
+        creditsTurn: null,
+        creditsVer: CREDITS_VER,
+        // 这轮金额来自日志全量（只补 ended 的），不是残段，别再三番五次去抬它。
+        partial: false,
+      };
+      insertRecord(record);
+      added += 1;
+    }
+    // 一次补几十轮时只落一次盘：rememberRecord 每次都会快照全量历史，
+    // 循环里调它会变成 O(n²) 的重复序列化。
+    if (added > 0 || raised > 0 || cleared > 0) {
+      state.history = historySnapshot();
+      saveState(state);
+      log(
+        'backfilled',
+        sessionId,
+        'new=' + added,
+        'raised=' + raised,
+        'cleared=' + cleared,
+        'of=' + scan.records.size,
+      );
+    }
+    return { added, raised, cleared, total: scan.records.size };
+  }
+
+  /** 只放进内存 Map 并维持上限，不做快照、不落盘（由调用方统一做）。 */
+  function insertRecord(record) {
+    let turns = history.get(record.sessionId);
+    if (!turns) {
+      turns = new Map();
+      history.set(record.sessionId, turns);
+    }
+    turns.set(record.turn, record);
+    if (turns.size > HISTORY_TURNS) turns.delete(turns.keys().next().value);
+    while (history.size > HISTORY_SESSIONS) {
+      const oldest = history.keys().next().value;
+      if (oldest === undefined) break;
+      history.delete(oldest);
+    }
+  }
+
+  /** 排队扫一个会话；同一会话同时只跑一个，扫完后 TTL 内不再重扫。 */
+  function scheduleBackfill(sessionId) {
+    if (!cfg.backfill || !sessionId) return false;
+    const now = Date.now();
+    const entry = backfills.get(sessionId);
+    if (entry && entry.running) return true;
+    if (entry && entry.done === true && now - entry.at <= BACKFILL_TTL_MS) return true;
+    // 控制并发：超了就等下一拍再排，不在这里排队等待。
+    if ([...backfills.values()].filter((it) => it.running).length >= BACKFILL_CONCURRENCY) {
+      return false;
+    }
+    const next = { at: now, running: true, done: Boolean(entry && entry.done), added: 0 };
+    backfills.set(sessionId, next);
+    void runBackfill(sessionId)
+      .then((result) => {
+        next.added = result ? result.added : 0;
+      })
+      .catch(() => {
+        next.added = 0;
+      })
+      .finally(() => {
+        next.running = false;
+        next.done = true;
+        next.at = Date.now();
+      });
+    return true;
+  }
+
   function finalizeTurn(sessionId, reason, subagent) {
     const agg = aggs.get(sessionId);
     if (!agg) return;
     aggs.delete(sessionId);
+    // 是否「残段」：本轮起跑时插件在不在。没看到 turn/start 就说明这一轮的
+    // 早先几步（乃至大半个轮次）没被订阅到——turn 68 只记到末尾 4 步，0.0168 对全量 1.4368。
+    // 标出来，回填才会来抬它（见 payloadFor 的 wantsBackfill）。
+    const partial = !starts.has(sessionId + '#' + agg.turn);
+    starts.delete(sessionId + '#' + agg.turn);
     const record = {
       sessionId,
       turn: agg.turn,
@@ -648,6 +949,7 @@ export function apply(ctx, rawConfig) {
       creditsTurn: null,
       // 版本标记：带它才说明 creditsTurn 是「本进程内实测」，可以跨重启保留。
       creditsVer: CREDITS_VER,
+      partial,
     };
     rememberRecord(record);
     addToday(record.amount, record.ts);
@@ -670,6 +972,9 @@ export function apply(ctx, rawConfig) {
     const type = event.type;
     const data = event.data || {};
     if (type === 'turn/start') {
+      // 记下「这一轮起跑时插件在场」：定格时据此判断记录是否为残段（见 finalizeTurn）。
+      const startTurn = num(data.turn, null);
+      if (startTurn !== null) starts.add(sid + '#' + startTurn);
       if (!isSubagent(session, sid)) void rebaseCredits();
       return;
     }
@@ -728,8 +1033,25 @@ export function apply(ctx, rawConfig) {
     // 绝不退回全局最后一轮——那正是把别的会话、别的模型的数字贴到这一行的原因。
     const scoped = sessionId !== '' || turn !== null;
     const record = scoped ? recordFor(sessionId, turn) : state.last;
-    const today =
-      state.todayDay === beijingParts(Date.now()).day ? state.todayAmount : 0;
+    // 这一行需要回填的两种情况：
+    //  1. 本机完全没有记录（插件挂载前的轮次、或重启/升级后）→ 补缺；
+    //  2. 有记录但 `partial` 不是 false（true=已确认残段，null=老记录未核实）→ 抬/核成全量。
+    //     只看 `!record` 会漏掉第 2 种：turn 68 有记录（0.0168），于是永远补不上。
+    // 扫描是异步的，这一拍先如实回答，并告诉客户端「还在补」，它下一拍再来问就有数了。
+    // 只对「明确问了 session+turn」的请求补：不带参数的请求是全局最后一轮，没有行可补。
+    const wantsBackfill =
+      cfg.backfill &&
+      scoped &&
+      sessionId !== '' &&
+      turn !== null &&
+      (!record || record.partial !== false);
+    if (wantsBackfill) scheduleBackfill(sessionId);
+    // 「正在补」与「补过了确实没有」必须分开：前者让客户端下一拍再问，
+    // 后者要让它按普通查询未命中处理（否则日志里没有的轮次会被无限重试）。
+    const pending = wantsBackfill && !backfillSettled(sessionId);
+    // 今日 = 当天所有轮次金额之和，从 history 派生（见 todayFromHistory 注释）。
+    // 不再读 state.todayAmount：那是增量累加器，回填进来的轮次进不去。
+    const today = cfg.showToday ? currentTodayAmount() : 0;
     const provider = record ? record.provider : null;
     // 只有 WorkBuddy 的轮次才用积分显示；其他 provider 仍按本地价格表算人民币。
     // 没有 provider 的记录（0.1.0 写入的旧磁盘记录）一律按人民币，不猜。
@@ -744,6 +1066,8 @@ export function apply(ctx, rawConfig) {
       showToday: cfg.showToday,
       currency: cfg.currency,
       scoped,
+      // 告诉客户端「这一行还没补到，下一拍再问」，让它别把这行当成永久留白。
+      pending,
       turn: record ? record.turn : null,
       amount: record ? record.amount : null,
       tokens: record ? record.tokens : null,

@@ -1,6 +1,6 @@
 {
   "name": "turn-cost-footer",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "type": "module",
   "description": "Shows each assistant turn's real cost in the completed-turn footer of DeepSeek Harness: CNY from true token usage, or WorkBuddy credits when a WorkBuddy provider is used.",
   "keywords": ["dsh", "dsh-plugin", "deepseek-harness", "cost", "usage", "token"],
@@ -18,12 +18,14 @@
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
+    "./prefill": "./prefill.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
     "index.js",
     "client.js",
+    "prefill.js",
     "selftest.mjs",
     "cordis.patch.yml",
     "locale/*.json",

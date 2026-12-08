@@ -20,6 +20,11 @@ window.__ModuleLoader__.load({
     const BACKFILL_PER_POLL = 4;
     // 一条旧行查不到记录时最多重试几次：轮次刚结束时 Host 可能还没写完。
     const MISS_RETRY_LIMIT = 20;
+    // 已有记录的旧行不是「查过就永久闭嘴」：Host 会把「残段」抬成全量
+    // （插件中途挂载时该轮只记到末尾几步，turn 68 差 85 倍），客户端不来取
+    // 就等于没修。所以每 RECHECK_MS 允许复查少量旧行，摊薄到每拍一两个。
+    const RECHECK_MS = 30000;
+    const RECHECK_PER_POLL = 2;
     const SELECTORS = {
       endRow: '[data-clock="end"]',
       endInfo: '[class*="endInfo"]',
@@ -34,6 +39,8 @@ window.__ModuleLoader__.load({
     const records = new Map();
     /** key -> 已经查空的次数，用来在有限次数后放弃补查。 */
     const misses = new Map();
+    /** key -> 上一次拿到记录的时刻，用来给旧行安排低频复查。 */
+    const checkedAt = new Map();
     /** 全局口径的当日累计（所有行共用同一份，随每次成功轮询刷新）。 */
     let daily = { todayUsage: null, creditsToday: null, currency: 'CNY', showToday: true };
     let unreachable = 0;
@@ -70,7 +77,10 @@ window.__ModuleLoader__.load({
     /** 行自己的记录 + 全局当日累计 → 这一行要显示的记录。 */
     function viewOf(record) {
       if (!record) return null;
-      const useCredits = Boolean(record.credits && record.credits.available);
+      // 一行只用一个单位口径：有积分快照就整行积分，没有就整行金额。
+      // 混着写（本轮 ¥1.01 · 今日 274.35 积分）比缺一项更糟。
+      const providerIsWorkBuddy = Boolean(record.credits && record.credits.available);
+      const useCredits = providerIsWorkBuddy && Number.isFinite(record.credits.turn);
       // 当日累计是全局口径，正常情况下由每次成功轮询刷新；万一这一 tick 还没读到
       // （刚启动、Host 刚重启），退回这一行自己那份，免得「今日」整段消失。
       const creditsToday =
@@ -95,6 +105,7 @@ window.__ModuleLoader__.load({
         creditsTurn: useCredits ? record.credits.turn : null,
         creditsToday: useCredits ? creditsToday : null,
         useCredits,
+        providerIsWorkBuddy,
         todayUsage,
       };
     }
@@ -129,6 +140,15 @@ window.__ModuleLoader__.load({
           isZh()
             ? '积分为 WorkBuddy 实际扣费；本轮为轮次内差值，今日为北京时间自然日累计（含子代理）'
             : 'credits are WorkBuddy actual charges; turn = in-turn delta, today = Beijing calendar day (subagents included)',
+        );
+      } else if (view.providerIsWorkBuddy) {
+        // 积分快照只活在 Host 进程内存里（freezeCredits 实测差值），会话日志只有 token
+        // 计数、没有积分字段，所以换渠道前的历史行永远补不出积分。这类行按金额显示，
+        // 并在 tooltip 里说清楚，免得看着像实测积分。
+        parts.push(
+          isZh()
+            ? 'WorkBuddy 轮次，但这一轮没有积分快照（只在结束当时可测），改按 token 折算金额'
+            : 'WorkBuddy turn without a credits snapshot (only measurable at settle time); shown as a token-based estimate',
         );
       }
       return parts.join(' · ');
@@ -285,7 +305,11 @@ window.__ModuleLoader__.load({
           }
         : null;
       records.set(sessionId + '#' + turn, record);
-      return record;
+      if (record) checkedAt.set(sessionId + '#' + turn, Date.now());
+      // Host 说「这一行正在从会话日志补」：这次查空不算 miss，否则客户端数够
+      // MISS_RETRY_LIMIT 就永久放弃，回填结果再也贴不上来。pending 随返回值走，
+      // 不放在循环外共享，免得一行刚补到就替下一行改了判定。
+      return { record, pending: data.pending === true && !record };
     }
 
     async function poll() {
@@ -301,21 +325,36 @@ window.__ModuleLoader__.load({
           if (prev === undefined || entry.turn > prev) newestTurn.set(entry.sessionId, entry.turn);
         }
         let backfill = 0;
+        let recheck = 0;
+        const now = Date.now();
         for (const entry of rows) {
           const isNewest = newestTurn.get(entry.sessionId) === entry.turn;
-          const known = records.get(entry.key) != null;
+          const hasRecord = records.get(entry.key) != null;
           const attempts = misses.get(entry.key) || 0;
+          // 最新那一行永远重问：它的记录要等 turn/end 才落定，当日累计也在涨。
           if (!isNewest) {
-            // 旧行一旦查到记录就不再重查；查不到的多试几次，避免「刚结束还查不到」被永久留白。
-            if (known) continue;
-            if (attempts >= MISS_RETRY_LIMIT) continue;
+            if (hasRecord) {
+              // 「有记录」不等于「永远正确」：Host 会把残段抬成全量（插件中途挂载
+              // 时该轮只记到末尾几步，turn 68 差 85 倍）。所以有记录的行也按
+              // RECHECK_MS 低频复查，且每拍限量，避免滚屏时把 Host 打满。
+              const seenAt = checkedAt.get(entry.key);
+              if (seenAt !== undefined && now - seenAt < RECHECK_MS) continue;
+              if (recheck >= RECHECK_PER_POLL) continue;
+              recheck += 1;
+            } else {
+              // 没记录的行：有限次重试后就放弃，免得永久留白的行一直占用额度。
+              if (attempts >= MISS_RETRY_LIMIT) continue;
+            }
+            // 额度用完只跳这一行，不能 break：最新那行在 DOM 末尾，
+            // 提前退出循环会让它再也轮不到重问，页脚当场停在旧数上。
             if (backfill >= BACKFILL_PER_POLL) continue;
             backfill += 1;
           }
           try {
-            const record = await fetchRecord(entry.sessionId, entry.turn);
-            if (record) misses.delete(entry.key);
-            else misses.set(entry.key, attempts + 1);
+            const result = await fetchRecord(entry.sessionId, entry.turn);
+            if (result.record) misses.delete(entry.key);
+            // Host 正在回填这一行：不计 miss，下一拍继续问。
+            else if (!result.pending) misses.set(entry.key, attempts + 1);
           } catch {
             unavailable();
             break;
@@ -337,6 +376,9 @@ window.__ModuleLoader__.load({
 
     return {
       inject: [],
+      // 只给 selftest 用：把纯函数暴露出去，好让「缺积分退回金额」这类规则被断言钉住。
+      // 运行时不读这个字段，ModuleLoader 也只用 apply。
+      __pure: { money, credits, viewOf, chipText, chipTitle },
       apply(ctx) {
         if (typeof ctx === 'object' && ctx && typeof ctx.effect === 'function') {
           ctx.effect(() => () => stop());

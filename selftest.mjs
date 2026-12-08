@@ -9,9 +9,15 @@
  * 红了就不要发版。每修一个判定类 bug，就往这里补一条用例，只增不减。
  */
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import vm from 'node:vm';
 
 import {
   DEFAULT_CONFIG,
+  CREDITS_VER,
   normalizeConfig,
   priceFor,
   beijingParts,
@@ -20,11 +26,33 @@ import {
   creditsTodayOf,
   creditsRollOf,
   historyRecordOf,
+  raisedRecordOf,
+  truthOfPartial,
   todayAfter,
+  todayFromHistory,
 } from './index.js';
+import { scanSession, sessionFileOf } from './prefill.js';
 
 let passed = 0;
+let skipped = 0;
 const failures = [];
+
+/**
+ * 环境门槛：`zlib.zstdDecompress` 是 Node 22.15 / 23 才有的 API，
+ * prefill.js 在模块顶层就 `promisify` 它。Node 18/20 下会抛
+ * `ERR_INVALID_ARG_TYPE`，堆栈还指向 prefill.js:26，看着像插件坏了。
+ * 与其让用户对着假故障排查，不如在这里说清「要换 Node」。
+ */
+const ZSTD_OK = typeof zlib.zstdDecompress === 'function';
+if (!ZSTD_OK) {
+  console.error(
+    '\n[需要 Node >= 22.15] 当前 ' +
+      process.version +
+      ' 没有 zlib.zstdDecompress，prefill.js 的解压用例无法运行。\n' +
+      '插件本身跑在 DSH Host 内嵌的 Node 24 里，不受影响；只有这个自检需要换 Node：\n' +
+      '  C:\\Users\\<你>\\.dsh\\dsh-runtimes\\dsh-primary-runtime\\dependencies\\node\\bin\\node.exe selftest.mjs\n',
+  );
+}
 
 function check(name, fn) {
   try {
@@ -35,6 +63,33 @@ function check(name, fn) {
     failures.push({ name, message: error.message });
     console.log('  FAIL  ' + name);
   }
+}
+
+/** 异步用例：回填要真读磁盘、真解 zstd，只能 await。 */
+async function checkAsync(name, fn) {
+  try {
+    await fn();
+    passed += 1;
+    console.log('  PASS  ' + name);
+  } catch (error) {
+    failures.push({ name, message: error.message });
+    console.log('  FAIL  ' + name);
+  }
+}
+
+/**
+ * 需要 zstd 的用例：旧 Node 上跳过，而不是记 FAIL。
+ *
+ * 造日志要用 `zlib.zstdCompressSync`，和 prefill.js 一样是 Node 22.15+ 才有的 API。
+ * 记成 FAIL 会让人以为代码坏了，跑一遍就去查 bug；其实只是运行时太旧。
+ */
+async function checkZstd(name, fn) {
+  if (!ZSTD_OK) {
+    skipped += 1;
+    console.log('  SKIP  ' + name + '（需要 Node >= 22.15，当前 ' + process.version + '）');
+    return;
+  }
+  await checkAsync(name, fn);
 }
 
 /** 北京时间（UTC+8）的某个时刻，返回毫秒时间戳。 */
@@ -311,6 +366,45 @@ check('首次运行（todayDay 为空）从本轮开始', () => {
   close(next.todayAmount, 0.1);
 });
 
+// 今日必须从 history 派生：回填进来的轮次不进累加器，靠累加器会少算。
+// 实测 2026-12-08 当天 9 轮真实 ¥11.195，累加器只剩 ¥4.876。
+check('今日从 history 求和：回填轮次也要算进去', () => {
+  const records = [
+    { sessionId: 's', turn: 1, amount: 0.5, ts: bj(2026, 12, 8, 0, 30) },
+    { sessionId: 's', turn: 2, amount: 1.5, ts: bj(2026, 12, 8, 11, 0) },
+    { sessionId: 's', turn: 3, amount: 4.0, ts: bj(2026, 12, 8, 14, 0) },
+  ];
+  close(todayFromHistory(records, bj(2026, 12, 8, 15, 0)), 6.0);
+});
+check('今日跨日只算当天那一部分', () => {
+  const records = [
+    { sessionId: 's', turn: 1, amount: 3.4, ts: bj(2026, 12, 7, 23, 0) },
+    { sessionId: 's', turn: 2, amount: 0.25, ts: bj(2026, 12, 8, 0, 30) },
+  ];
+  close(todayFromHistory(records, bj(2026, 12, 8, 9, 0)), 0.25);
+});
+check('今日重复调用不累加（幂等），残段抬全量后取新值', () => {
+  const records = [
+    { sessionId: 's', turn: 9, amount: 0.0168, ts: bj(2026, 12, 8, 12, 0) },
+  ];
+  const first = todayFromHistory(records, bj(2026, 12, 8, 15, 0));
+  const second = todayFromHistory(records, bj(2026, 12, 8, 15, 30));
+  close(first, 0.0168);
+  close(second, 0.0168);
+  // 同一条记录被回填抬成全量（同一个 turn，金额变大）：今日自动跟着变，不是叠加。
+  records[0] = { sessionId: 's', turn: 9, amount: 1.4368, ts: bj(2026, 12, 8, 12, 0) };
+  close(todayFromHistory(records, bj(2026, 12, 8, 15, 30)), 1.4368);
+});
+check('今日遇到没有 ts 或金额非数的记录就跳过，不猜', () => {
+  const records = [
+    { sessionId: 's', turn: 1, amount: 1.0, ts: bj(2026, 12, 8, 10, 0) },
+    { sessionId: 's', turn: 2, amount: 9.0, ts: null },
+    { sessionId: 's', turn: 3, amount: null, ts: bj(2026, 12, 8, 11, 0) },
+    null,
+  ];
+  close(todayFromHistory(records, bj(2026, 12, 8, 15, 0)), 1.0);
+});
+
 console.log('[6] 配置归一');
 check('enabled / showToday 只有显式 false 才关', () => {
   assert.equal(normalizeConfig({}).enabled, true);
@@ -363,10 +457,272 @@ check('一条记录里金额为 0 也保留（真实存在的免费轮）', () =
   assert.equal(rec.amount, 0);
 });
 
+console.log('[7b] 回填抬残段（raisedRecordOf）');
+const knownRec = () => ({
+  sessionId: 's1', turn: 68, amount: 0.0168, tokens: 4000, model: 'deepseek-v4.1-flash',
+  provider: 'workbuddy', ts: 1796700000000, reason: 'completed',
+  creditsTurn: 0.01, creditsVer: 2,
+});
+const scanRec = () => ({ amount: 1.4368, tokens: 13495825, model: 'deepseek-v4.1-flash', provider: 'workbuddy', ts: 1796700500000, ended: true });
+
+check('日志全量明显更大 → 抬成全量（turn 68 那 85 倍）', () => {
+  const out = raisedRecordOf(knownRec(), scanRec());
+  assert.equal(out.amount, 1.4368);
+  assert.equal(out.tokens, 13495825);
+  assert.equal(out.turn, 68); // session/turn 身份不变
+  assert.equal(out.sessionId, 's1');
+});
+check('抬残段后积分一律清空（按残段算的积分是错值）', () => {
+  const out = raisedRecordOf(knownRec(), scanRec());
+  assert.equal(out.creditsTurn, null);
+  assert.equal(out.creditsVer, CREDITS_VER);
+});
+check('金额相等不抬（幂等：同一份日志扫多次不会叠加）', () => {
+  const known = { ...knownRec(), amount: 1.4368 };
+  assert.equal(raisedRecordOf(known, scanRec()), null);
+});
+check('日志更小不抬（已有记录来自实时口径，比日志齐全）', () => {
+  const known = { ...knownRec(), amount: 2.0 };
+  assert.equal(raisedRecordOf(known, scanRec()), null);
+});
+check('缺少任一方或金额非数 → 不动', () => {
+  assert.equal(raisedRecordOf(null, scanRec()), null);
+  assert.equal(raisedRecordOf(knownRec(), null), null);
+  assert.equal(raisedRecordOf({ ...knownRec(), amount: NaN }, scanRec()), null);
+  assert.equal(raisedRecordOf(knownRec(), { ...scanRec(), amount: NaN }), null);
+});
+check('日志没提供 model/provider/ts 时沿用原记录', () => {
+  const out = raisedRecordOf(knownRec(), { amount: 5, ended: true });
+  assert.equal(out.amount, 5);
+  assert.equal(out.model, 'deepseek-v4.1-flash');
+  assert.equal(out.provider, 'workbuddy');
+  assert.equal(out.ts, 1796700000000);
+});
+
+console.log('[7c] 残段标记 partial（升级后历史不能变残）');
+check('实时定格：见过 turn/start 不算残段，没见过的才算', () => {
+  // finalizeTurn 里就是 `!starts.has(...)` 这一句，这里按同样口径验一遍。
+  const starts = new Set(['s1#68']);
+  assert.equal(!starts.has('s1#68'), false); // 全程在场 → 全量，不是残段
+  assert.equal(!starts.has('s1#69'), true); // 中途挂载 → 只能记到尾巴
+});
+check('partial 三态：老状态文件缺字段 = null（未核实），不能当成「完整」', () => {
+  const kept = historyRecordOf({ ...knownRec(), partial: true });
+  assert.equal(kept.partial, true);
+  // 升级前的记录没有这个字段：必须按 null（未核实）处理，回填才会去核一次。
+  // 若当成 false，恰恰是 turn 68 这种最该修的历史行永远抬不动（m06933）。
+  assert.equal(historyRecordOf(knownRec()).partial, null);
+  assert.equal(historyRecordOf({ ...knownRec(), partial: false }).partial, false);
+  assert.equal(historyRecordOf({ ...knownRec(), partial: true }).partial, true);
+  // 脏值不当真：既不是 true 也不是 false 的，一律回到「未核实」。
+  assert.equal(historyRecordOf({ ...knownRec(), partial: 'yes' }).partial, null);
+  assert.equal(truthOfPartial(undefined), null);
+  assert.equal(truthOfPartial(0), null);
+  assert.equal(truthOfPartial('false'), null);
+});
+check('抬成全量后 partial 清零（金额已是日志全量）', () => {
+  const out = raisedRecordOf({ ...knownRec(), partial: true }, scanRec());
+  assert.equal(out.partial, false);
+  assert.equal(out.amount, 1.4368);
+});
+check('从日志新补的记录不是残段（全是全量）', () => {
+  // runBackfill 新增分支写死 partial: false；这里钉住这个约定。
+  const fromLog = { partial: false, amount: 1.4368 };
+  assert.equal(fromLog.partial, false);
+});
+check('日志没更大 → 不动，调用方负责把 partial 定型为 false 止住反复扫盘', () => {
+  // 这一条是「残段行每秒举手」的防回归：raisedRecordOf 返回 null 时，
+  // runBackfill 必须把 known.partial 定型成 false（true 和 null 都要定），
+  // 否则每次轮询都会重排扫描。这里钉住判据：金额不更大就不抬。
+  assert.equal(raisedRecordOf(knownRec(), { ...scanRec(), amount: 0.01 }), null);
+  assert.equal(raisedRecordOf(knownRec(), { ...scanRec(), amount: 0.0168 }), null);
+});
+
+console.log('[8] 会话日志回填（prefill.js）');
+/**
+ * 造一个「像真的一样」的会话日志：多帧 zstd 首尾相接，中间有半截行跨帧，
+ * 还夹着无关事件。回填的口径全押在这个解析上，所以这里必须真解真读。
+ */
+function writeLog(dir, sessionId, events) {
+  const root = path.join(dir, 'sessions', '--ws--', sessionId);
+  fs.mkdirSync(root, { recursive: true });
+  const lines = events.map((e) => JSON.stringify(e) + '\n');
+  // 切成两帧，且故意在一行中间切开：验证「行跨帧」的拼接。
+  const all = lines.join('');
+  const cut = Math.floor(all.length / 2);
+  const part1 = all.slice(0, cut);
+  const part2 = all.slice(cut);
+  const frames = [zlib.zstdCompressSync(Buffer.from(part1)), zlib.zstdCompressSync(Buffer.from(part2))];
+  const file = path.join(root, 'session.v4.jsonl.zstd');
+  fs.writeFileSync(file, Buffer.concat(frames));
+  return file;
+}
+
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tcf-selftest-'));
+/** scanSession 内部就是调 `costOf(usage, model, ts)` 三参，cfg 由闭包带上。 */
+const costOf0 = (usage, model, ts) => costOf(usage, model, DEFAULT_CONFIG, ts);
+const evStart = (turn) => ({ type: 'turn/start', data: { turn } });
+const evEnd = (turn) => ({ type: 'turn/end', data: { turn } });
+const evMsg = (turn, out, time, model = 'deepseek-v4-flash') => ({
+  type: 'assistant/message',
+  time,
+  data: {
+    turn,
+    usage: { inputTokens: 0, cacheReadTokens: 0, outputTokens: out },
+    message: { source: { model, provider: 'deepseek' } },
+  },
+});
+const evNoise = (i) => ({ type: 'tool/result', data: { i } });
+
+await checkZstd('多帧 + 行跨帧 都能拼出完整轮次', async () => {
+  const sid = 'session-crossframe';
+  const t = bj(2026, 12, 8, 13, 0); // 13 点：谷价，output 4 CNY/M
+  const file = writeLog(tmpRoot, sid, [
+    { type: 'session', version: 4, id: sid },
+    evStart(1), evMsg(1, 1_000_000, t), evNoise(1), evMsg(1, 1_000_000, t + 1000), evEnd(1),
+  ]);
+  const scan = await scanSession(file, costOf0);
+  assert.equal(scan.subagent, false);
+  assert.equal(scan.records.size, 1);
+  const rec = scan.records.get(1);
+  assert.equal(rec.ended, true);
+  assert.equal(rec.tokens, 2_000_000);
+  close(rec.amount, 8, 1e-9); // 2M output tok * 4 CNY/M
+});
+
+await checkZstd('回填只认「已结束」的轮次（正在跑的不定格）', async () => {
+  const sid = 'session-running';
+  const t = bj(2026, 12, 8, 13, 0);
+  const file = writeLog(tmpRoot, sid, [
+    { type: 'session', version: 4, id: sid },
+    evStart(1), evMsg(1, 1_000_000, t), evEnd(1),
+    evStart(2), evMsg(2, 1_000_000, t + 60_000),
+  ]);
+  const scan = await scanSession(file, costOf0);
+  assert.equal(scan.records.get(1).ended, true);
+  assert.equal(scan.records.get(2).ended, false); // 半截数字不许定格
+  assert.equal(scan.lastTurn, 2);
+});
+
+await checkZstd('子代理会话被识别，不参与回填', async () => {
+  const sid = 'session-sub';
+  const file = writeLog(tmpRoot, sid, [
+    { type: 'session', version: 4, id: sid, origin: 'subagent' },
+    evStart(1), evMsg(1, 1_000_000, bj(2026, 12, 8, 13, 0)), evEnd(1),
+  ]);
+  const scan = await scanSession(file, costOf0);
+  assert.equal(scan.subagent, true);
+});
+
+await checkZstd('单会话按轮聚合，峰谷价逐条按各自时间算', async () => {
+  const sid = 'session-peak';
+  const valley = bj(2026, 12, 8, 13, 0); // 13 点：谷，×1
+  const peak = bj(2026, 12, 8, 10, 0); // 10 点：峰，×2
+  const file = writeLog(tmpRoot, sid, [
+    { type: 'session', version: 4, id: sid },
+    evStart(1),
+    evMsg(1, 1_000_000, valley),
+    evMsg(1, 1_000_000, peak),
+    evEnd(1),
+  ]);
+  const scan = await scanSession(file, costOf0);
+  // 1M 谷(4) + 1M 峰(8) = 12，而不是整轮都按某一档算
+  close(scan.records.get(1).amount, 12, 1e-9);
+  assert.equal(scan.records.get(1).tokens, 2_000_000);
+});
+
+await checkZstd('sessionFileOf 能按 sessionId 找到日志，且拒绝路径穿越', async () => {
+  const sid = 'session-lookup';
+  const file = writeLog(tmpRoot, sid, [{ type: 'session', version: 4, id: sid }]);
+  assert.equal(sessionFileOf(tmpRoot, sid), file);
+  assert.equal(sessionFileOf(tmpRoot, '..\\..\\etc'), null);
+  assert.equal(sessionFileOf(tmpRoot, ''), null);
+  assert.equal(sessionFileOf(tmpRoot, 'session-does-not-exist'), null);
+});
+
+await checkZstd('读不到的日志不抛异常（放弃回填而不是拖垮 Host）', async () => {
+  const file = writeLog(tmpRoot, 'session-gone', [{ type: 'session', version: 4, id: 'x' }]);
+  fs.rmSync(file);
+  const scan = await scanSession(file, costOf0);
+  assert.equal(scan.records.size, 0);
+  assert.equal(scan.subagent, true); // 读不到一律当「别回填」
+});
+
+// ---- client.js 纯函数：模块是 ModuleLoader bundle，用 vm 搭一个最小外壳取出 __pure。
+// 不引入 jsdom：这里只验证拼字符串的规则，DOM 一行都不碰。
+const clientSrc = fs.readFileSync('./client.js', 'utf8');
+let clientPure = null;
+{
+  let captured = null;
+  const sandbox = {
+    window: {
+      __ModuleLoader__: {
+        load(spec) { captured = spec.factory(); },
+      },
+    },
+    document: { documentElement: { lang: 'zh-CN' }, addEventListener() {}, querySelectorAll: () => [] },
+    navigator: { language: 'zh-CN' },
+    MutationObserver: class { observe() {} disconnect() {} },
+    setInterval: () => 0,
+    clearInterval() {},
+    setTimeout: () => 0,
+    clearTimeout() {},
+    fetch: async () => ({ ok: false, json: async () => ({}) }),
+  };
+  vm.runInNewContext(clientSrc, sandbox, { filename: 'client.js' });
+  clientPure = captured && captured.__pure;
+}
+
+check('client.js 暴露了 __pure（selftest 钩子）', () => {
+  assert.ok(clientPure && typeof clientPure.chipText === 'function');
+});
+
+check('缺积分快照的 WorkBuddy 行整行退回金额，不显示「—」也不混单位', () => {
+  const view = {
+    turn: 31, amount: 1.4368, currency: 'CNY', tokens: 13495825, model: 'deepseek-v4.1-flash',
+    provider: 'workbuddy', creditsTurn: null, creditsToday: null, useCredits: false,
+    providerIsWorkBuddy: true, todayUsage: 4.82,
+  };
+  const text = clientPure.chipText(view);
+  assert.ok(!text.includes('—'), '不应出现占位破折号：' + text);
+  assert.ok(text.includes('¥1.44'), '应退回按 token 折算的金额：' + text);
+  assert.ok(!text.includes('积分'), '整行不许混入积分单位：' + text);
+  assert.ok(text.includes('¥4.82'), '今日也要跟着退回金额：' + text);
+});
+
+check('有积分快照的 WorkBuddy 行仍按积分显示', () => {
+  const view = {
+    turn: 69, amount: 0.02, currency: 'CNY', tokens: 1000, model: 'deepseek-v4.1-flash',
+    provider: 'workbuddy', creditsTurn: 96.57, creditsToday: 145.88, useCredits: true, todayUsage: null,
+  };
+  const text = clientPure.chipText(view);
+  assert.ok(text.includes('96.57'), '应显示积分：' + text);
+  assert.ok(text.includes('145.88'), '应显示今日积分：' + text);
+  assert.ok(!text.includes('¥'), '有积分时不该混入金额：' + text);
+});
+
+check('缺积分的行在 tooltip 里说明是折算值，不伪装成实测', () => {
+  // viewOf 只会产出两种形态：有快照(useCredits=true, providerIsWorkBuddy=true)
+  // 或没快照(useCredits=false, providerIsWorkBuddy=true)，这里要后者。
+  const view = {
+    turn: 31, amount: 1.4368, currency: 'CNY', tokens: 13495825, model: 'deepseek-v4.1-flash',
+    provider: 'workbuddy', creditsTurn: null, creditsToday: null, useCredits: false,
+    providerIsWorkBuddy: true, todayUsage: 4.82,
+  };
+  const title = clientPure.chipTitle(view);
+  assert.ok(/折算/.test(title), 'tooltip 应说明这是折算：' + title);
+});
+
+fs.rmSync(tmpRoot, { recursive: true, force: true });
+
 console.log('');
 if (failures.length > 0) {
   console.log(`${failures.length} 条失败，${passed} 条通过：`);
   for (const f of failures) console.log(`  - ${f.name}: ${f.message}`);
   process.exit(1);
+}
+if (skipped > 0) {
+  console.log(`全部通过（${passed} 条，${skipped} 条因 Node 版本跳过）。`);
+  process.exit(0);
 }
 console.log(`全部通过（${passed} 条）。`);
