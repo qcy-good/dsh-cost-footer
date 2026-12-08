@@ -874,7 +874,7 @@ check('viewOf：WorkBuddy 行即使 creditsTurn 为 null 也判 useCredits', () 
   assert.ok(!text.includes('¥'), '不许退回人民币：' + text);
 });
 
-check('国际版行：模型名后带 · sg；国内行不带（v0.2.6 恢复）', () => {
+check('国际版行：模型名后带 -sg；国内行不带（v0.2.7）', () => {
   const base = {
     turn: 1, amount: 0.1, currency: 'CNY', tokens: 100,
     model: 'DeepSeek-V4.1-Flash', todayUsage: 1,
@@ -883,9 +883,9 @@ check('国际版行：模型名后带 · sg；国内行不带（v0.2.6 恢复）
   const globalText = clientPure.chipText(
     clientPure.viewOf({ ...base, provider: 'workbuddy-global' })
   );
-  assert.ok(globalText.includes('(DeepSeek-V4.1-Flash · sg)'), '国际版要带 · sg：' + globalText);
+  assert.ok(globalText.includes('(DeepSeek-V4.1-Flash-sg)'), '国际版要带 -sg：' + globalText);
   const cnText = clientPure.chipText(clientPure.viewOf({ ...base, provider: 'workbuddy' }));
-  assert.ok(!cnText.includes('· sg'), '国内版不带 · sg：' + cnText);
+  assert.ok(!cnText.includes('-sg'), '国内版不带 -sg：' + cnText);
 });
 
 check('有积分快照的 WorkBuddy 行仍按积分显示', () => {

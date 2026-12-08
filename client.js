@@ -196,18 +196,18 @@ window.__ModuleLoader__.load({
       }
       let text = parts.length > 0 ? '· ' + parts.join(' · ') : '';
       // 模型名直接写在这一行上：一眼能看出这一轮是哪个模型/渠道算出来的。
-      // 国际版（workbuddy-global）必须带 `· sg`：v0.2.5 给 `-sg` 加了显示名映射，
-      // 把原本可见的渠道标记吞了（用户 m02403 反馈），这里按 provider 恢复。
+      // 国际版（workbuddy-global）必须带 `-sg`：v0.2.5 给 `-sg` 加了显示名映射，
+      // 把原本随原始 id 可见的渠道标记吞了（用户 m02403 反馈），这里按 provider 恢复。
       const label = modelLabelOf(view);
       if (label) text += ' (' + label + ')';
       return text;
     }
 
-    /** 页脚/悬浮标题里显示的模型名；国际版渠道带 `· sg` 后缀。 */
+    /** 页脚/悬浮标题里显示的模型名；国际版渠道带 `-sg` 后缀（用户 m02555 选 -sg 形式）。 */
     function modelLabelOf(view) {
       if (!view.model) return null;
       const name = String(view.model);
-      return view.provider === 'workbuddy-global' ? name + ' · sg' : name;
+      return view.provider === 'workbuddy-global' ? name + '-sg' : name;
     }
 
     function chipTitle(view) {
