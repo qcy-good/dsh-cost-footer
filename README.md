@@ -28,7 +28,7 @@ dsh plugin --profile web add github:qcy-good/turn-cost-footer
 ```
 
 或把本目录放进 profile 的 `node_modules` 后用插件管理器安装（`plugin_manager install_bundle`）。
-上架市场的步骤见 [PUBLISHING.md](PUBLISHING.md)。
+上架状态与发版要点见 [PUBLISHING.md](PUBLISHING.md)。
 
 ## 两种计价模式
 
