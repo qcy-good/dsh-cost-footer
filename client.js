@@ -123,6 +123,7 @@ window.__ModuleLoader__.load({
         currency: record.currency,
         tokens: record.tokens,
         model: record.model,
+        modelTag: record.modelTag,
         provider: record.provider,
         creditsTurn: useCredits ? record.credits.turn : null,
         creditsToday: useCredits ? creditsToday : null,
@@ -196,18 +197,24 @@ window.__ModuleLoader__.load({
       }
       let text = parts.length > 0 ? '· ' + parts.join(' · ') : '';
       // 模型名直接写在这一行上：一眼能看出这一轮是哪个模型/渠道算出来的。
-      // 国际版（workbuddy-global）必须带 `-sg`：v0.2.5 给 `-sg` 加了显示名映射，
-      // 把原本随原始 id 可见的渠道标记吞了（用户 m02403 反馈），这里按 provider 恢复。
+      // 渠道后缀只认「原始模型 id」自带的 `-sg`（Host 用 `modelTag` 告诉我们），
+      // 不按 provider 一刀切：`workbuddy-global` 里既有带 -sg 的新加坡 id，
+      // 也有不带的普通 id，按 provider 补就会把两者混成同一个名字（用户 m05182）。
       const label = modelLabelOf(view);
       if (label) text += ' (' + label + ')';
       return text;
     }
 
-    /** 页脚/悬浮标题里显示的模型名；国际版渠道带 `-sg` 后缀（用户 m02555 选 -sg 形式）。 */
+    /**
+     * 页脚/悬浮标题里显示的模型名：产品名 + 渠道后缀。
+     *
+     * 后缀由 `view.modelTag` 决定（Host 从原始模型 id 的 `-sg` 判出）：
+     * 只有真正的新加坡 id 才显示 `-sg`；同为国际版、但 id 不带后缀的行保持干净名字。
+     */
     function modelLabelOf(view) {
       if (!view.model) return null;
       const name = String(view.model);
-      return view.provider === 'workbuddy-global' ? name + '-sg' : name;
+      return view.modelTag ? name + '-' + String(view.modelTag) : name;
     }
 
     function chipTitle(view) {
@@ -389,6 +396,9 @@ window.__ModuleLoader__.load({
             // 照抄会让原生 DeepSeek 的行看起来像另一个模型（见 Host 的 modelDisplayName）。
             model: data.modelName || data.model || null,
             modelId: data.model || null,
+            // 渠道标记由 Host 从原始模型 id 判定（带 `-sg` 才是新加坡渠道）；
+            // 客户端不再按 provider 猜（用户 m05182：之前能区分出 -sg 新加坡渠道）。
+            modelTag: typeof data.modelTag === 'string' ? data.modelTag : null,
             provider: data.provider,
             // 这一行自己的「今日」备份：全局值暂时读不到时用它顶上。
             todayUsage: typeof data.todayUsage === 'number' ? data.todayUsage : null,

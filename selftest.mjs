@@ -874,17 +874,23 @@ check('viewOf：WorkBuddy 行即使 creditsTurn 为 null 也判 useCredits', () 
   assert.ok(!text.includes('¥'), '不许退回人民币：' + text);
 });
 
-check('国际版行：模型名后带 -sg；国内行不带（v0.2.7）', () => {
+check('渠道后缀跟原始模型 id 走：只有 -sg 的新加坡 id 才带后缀（v0.2.8）', () => {
+  // 用户 m05182：workbuddy-global 下既有不带后缀的 id，也有带 -sg 的新加坡 id；
+  // 旧实现按 provider 一律补 -sg，把两者混成同一个名字，页脚再也区分不出渠道。
   const base = {
     turn: 1, amount: 0.1, currency: 'CNY', tokens: 100,
     model: 'DeepSeek-V4.1-Flash', todayUsage: 1,
     credits: { available: true, turn: 0.03, today: 9.01, free: false },
   };
-  const globalText = clientPure.chipText(
-    clientPure.viewOf({ ...base, provider: 'workbuddy-global' })
+  const sgText = clientPure.chipText(
+    clientPure.viewOf({ ...base, provider: 'workbuddy-global', modelTag: 'sg' })
   );
-  assert.ok(globalText.includes('(DeepSeek-V4.1-Flash-sg)'), '国际版要带 -sg：' + globalText);
-  const cnText = clientPure.chipText(clientPure.viewOf({ ...base, provider: 'workbuddy' }));
+  assert.ok(sgText.includes('(DeepSeek-V4.1-Flash-sg)'), '新加坡 id 才带 -sg：' + sgText);
+  const plainText = clientPure.chipText(
+    clientPure.viewOf({ ...base, provider: 'workbuddy-global', modelTag: '' })
+  );
+  assert.ok(!plainText.includes('-sg'), '普通国际版不该被标成 -sg：' + plainText);
+  const cnText = clientPure.chipText(clientPure.viewOf({ ...base, provider: 'workbuddy', modelTag: '' }));
   assert.ok(!cnText.includes('-sg'), '国内版不带 -sg：' + cnText);
 });
 

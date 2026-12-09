@@ -1876,6 +1876,14 @@ export function apply(ctx, rawConfig) {
       model: record ? record.model : null,
       /** 括号里该显示的名字：内部路由 id 换成产品名（见 modelDisplayName）。 */
       modelName: record ? modelDisplayName(record.model) : null,
+      /**
+       * 渠道标记，只认「原始模型 id」的自带后缀，不认 provider。
+       *
+       * `workbuddy-global` 里有一条 id 不带 `-sg`（`deepseek-v4.1-flash`），也有一条带
+       * （`deepseek-v4.1-flash-sg`）。旧做法按 provider 一律补 `-sg`，把前者也标成了
+       * 新加坡渠道，页脚再也分不出两者（用户 m05182：之前能区分出 -sg 新加坡渠道）。
+       */
+      modelTag: record && String(record.model).endsWith('-sg') ? 'sg' : '',
       provider,
       ts: record ? record.ts : null,
       reason: record ? record.reason : null,
