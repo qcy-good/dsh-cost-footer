@@ -92,3 +92,21 @@ git push origin main
 | `market/PR-body.md` | PR 正文草稿 |
 | `screenshots.json` | 市场详情页截图声明（1–8 张，仓库内相对路径） |
 | `icon.svg` | DSH 插件列表里的图标（市场 tile 另用 `icon:` 字段，需 GitHub 托管的位图） |
+
+## 七、市场怎么判断「有新版本 / 更新内容」（机制）
+
+交接文档只留结论，机制与判定细节在这里：
+
+- **徽标**：按安装串类型判断。`github:` 读 `raw.githubusercontent.com/<repo>/HEAD/package.json` 的 `version`，与本机已装版本比大小；`link:` / `file:` 安装**永不提示**。
+- **本机看不到自己的徽标**：本机是 `link:C:/Users/Yang/Desktop/DshPlugin/turn-cost-footer`，市场归为 `linked`，`updateAvailable` 恒为 `false`。判断发版成功要去别人的机器看，或直接查 `awesome-dsh-plugin.com/updates.json`。
+- **更新内容**：市场不现场问 GitHub。上游每天 02:23 UTC 由 CI 生成 `updates.json`（每个仓库「最新 Release 正文 + 最近 5 条 commit」，正文截断 4 KB），本地市场再每小时缓存一次，并按用户「已装版本对应的 commit」切一段显示。最长 24 小时才刷到。
+- **判定顺序**（`dshmarket\lib\changelog.js`）：有 `release.body` 或 `release.tag` 优先显示「版本说明」，否则「提交记录」，两者都没有则回 `{kind:'none'}`、界面提示「该插件未提供更新说明」。
+- **`unreleasedCommit` 分支**（`dshmarket\lib\updates.js`）：版本号没涨但 `main` 有新 commit 时，徽标仍提示「有新提交」——所以别在不涨版本的提交里改运行代码。
+
+## 八、凭据与执行环境坑
+
+- **`raw.githubusercontent.com/.../HEAD/` 有 CDN 缓存**：推送后 100 秒以上仍可能返回旧内容。验证推送结果用 `git show origin/main:<文件>` 或 GitHub API（`/contents?ref=<sha>`），别拿 raw 地址判断「推没推上去」——曾被它骗着以为推送失败。
+- **PAT 被吊销后** `git push` 报 `remote: Invalid username or token. Password authentication is not supported for Git Operations.`；重新走浏览器授权时**不要**设 `GCM_INTERACTIVE`（设成 `never` 只能取已有凭据）。
+- **匿名调 GitHub API 会被限流**（`API rate limit exceeded`）。查 PR / check 状态要用 `git credential fill` 取到的 `gho_` token 带 `Authorization: Bearer`。
+- **PowerShell 5.1 没有 `ProcessStartInfo.ArgumentList`**：跑探针要用 `Start-Process -ArgumentList ... -Wait -NoNewWindow -RedirectStandardOutput/Err`。
+- **PowerShell 5.1 不认 `-Encoding utf8NoBOM`**：写无 BOM UTF-8 用 `[System.IO.File]::WriteAllText(<路径>, <内容>, (New-Object System.Text.UTF8Encoding(False)))`；条目 YAML 存成 GBK 会让 CI 报「条目不合法」。
