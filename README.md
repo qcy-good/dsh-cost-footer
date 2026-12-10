@@ -1,4 +1,4 @@
-# turn-cost-footer（本轮花费）
+# dsh-cost-footer（本轮花费）
 
 在每条助手回复的页脚末尾、时间之后，追加**本轮真实消耗**与累计：
 
@@ -24,7 +24,7 @@
 
 ```sh
 # 从 GitHub 直接装（仓库推送之后）
-dsh plugin --profile web add github:qcy-good/turn-cost-footer
+dsh plugin --profile web add github:qcy-good/dsh-cost-footer
 ```
 
 或把本目录放进 profile 的 `node_modules` 后用插件管理器安装（`plugin_manager install_bundle`）。
@@ -110,7 +110,7 @@ DSH 一重启就从 0 重来**（`dsh-connect-workbuddy` 有意不落盘，避�
 3. **折算**：金额 = Σ(各字段 token / 1,000,000 × 对应单价)，单价为「元 / 百万 token」。
    峰时（北京时间工作日 9–12、14–18）单价 × `peakMultiplier`，其余为谷时价。
 4. **对外只有一个接口**，而且是本插件自己注册的只读路由，供 Client 半边轮询：
-   `GET /turn-cost-footer/turn.json`。没有调用 DeepSeek 的余额 / 账单接口，没有读
+   `GET /dsh-cost-footer/turn.json`。没有调用 DeepSeek 的余额 / 账单接口，没有读
    `credentials`，也没有走 `llm` 服务。
 
 实测样例（真实一轮）：`turn 50`，3,025,392 tok，`deepseek-flash` → ¥0.0840。
@@ -121,15 +121,15 @@ DSH 一重启就从 0 重来**（`dsh-connect-workbuddy` 有意不落盘，避�
 
 - 每收到 `assistant/message`，按上表把该 step 的用量折算成金额并累加到本 Turn；
 - 收到 `turn/end` 时结算，`seq` 自增，记录进历史表（按 `sessionId + turn` 索引），
-  这份历史连同最近一轮一起写进 `$DSH_HOME/.turn-cost-footer.json`
-  （默认 `~/.dsh/.turn-cost-footer.json`，每个会话最多 200 轮、最多 40 个会话），
+  这份历史连同最近一轮一起写进 `$DSH_HOME/.dsh-cost-footer.json`
+  （默认 `~/.dsh/.dsh-cost-footer.json`，每个会话最多 200 轮、最多 40 个会话），
   所以刷新页面、重启应用、升级插件之后，**已经跑过的旧轮次仍然能看到自己那一份消耗**；
 - 子代理会话的轮次只计入「今日消耗」，不会顶掉你正在看的会话页脚；
 - WorkBuddy 模式下另起一个 1 秒定时器读积分累计（见上）；
 - 只暴露一条只读路由：
 
 ```json
-GET /turn-cost-footer/turn.json?session=<id>&turn=<n>
+GET /dsh-cost-footer/turn.json?session=<id>&turn=<n>
 {
   "ok": true, "seq": 3, "enabled": true, "showToday": true, "currency": "CNY",
   "scoped": true,
@@ -159,7 +159,7 @@ WorkBuddy 行用积分文本显示，`amount` 仍然照算但只作调试参考�
   `(会话, 轮次)`，然后**为这一行单独**请求 `?session=…&turn=…`；
 - 每个会话「最后那一轮」每 tick 重读（记录在 `turn/end` 之后才落定，今日累计也在涨），
   其余旧行只补查，每 tick 最多 `BACKFILL_PER_POLL = 4` 条；
-- 写到 DOM 时把 `span.turn-cost-footer-cost` 插在时间之后
+- 写到 DOM 时把 `span.dsh-cost-footer-cost` 插在时间之后
   （`[data-clock="end"]` 行里的 `[class*="endInfo"]`），字号取时间的计算样式；
 - 用户消息没有这行页脚，所以永远不会被注入；
 - React 重渲染会重建页脚，靠 `MutationObserver` + 120 ms 合并重绘补插；

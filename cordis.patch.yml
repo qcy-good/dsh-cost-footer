@@ -1,9 +1,9 @@
-# Mount the turn-cost-footer bundle in this profile.
+# Mount the dsh-cost-footer bundle in this profile.
 # Toggle: set `enabled: false` below (Client hides every chip and stops inserting),
 # or disable the whole row with the plugin manager.
 - insert:
-    - id: turn-cost-footer
-      name: turn-cost-footer
+    - id: dsh-cost-footer
+      name: dsh-cost-footer
       config:
         enabled: true
         showToday: true

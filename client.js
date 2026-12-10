@@ -1,5 +1,5 @@
 /**
- * Client half of turn-cost-footer.
+ * Client half of dsh-cost-footer.
  *
  * The conversation has no per-message footer slot, so the chip is injected into the
  * completed-Turn footer line that already renders `用量 … · 时间`. Every selector lives
@@ -9,12 +9,12 @@
  * （`[data-conversation-session]` / `[data-turn-tail]`），再向 Host 要这一行自己的记录。
  * 绝不把「全局最后一轮」贴到所有行上——那会让别的会话、别的模型的行显示同一个数。
  *
- * Data comes from the Host half (`/turn-cost-footer/turn.json`) — never estimated here.
+ * Data comes from the Host half (`/dsh-cost-footer/turn.json`) — never estimated here.
  */
 window.__ModuleLoader__.load({
-  id: 'turn-cost-footer',
+  id: 'dsh-cost-footer',
   factory() {
-    const ENDPOINT = '/turn-cost-footer/turn.json';
+    const ENDPOINT = '/dsh-cost-footer/turn.json';
     const POLL_MS = 1000;
     // 每轮最多补查多少个还没有记录的旧行，避免一次滚出几十行时把 Host 打满。
     const BACKFILL_PER_POLL = 4;
@@ -32,7 +32,7 @@ window.__ModuleLoader__.load({
       turnTail: '[data-turn-tail]',
       turnRow: '[data-chat-turn]',
     };
-    const CHIP_CLASS = 'turn-cost-footer-cost';
+    const CHIP_CLASS = 'dsh-cost-footer-cost';
 
     let enabled = true;
     /** key -> 该行自己的结算记录；null = Host 明确回答「这一行没有记录」。 */

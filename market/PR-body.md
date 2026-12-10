@@ -3,15 +3,15 @@
 ## 标题
 
 ```
-Add turn-cost-footer
+Add dsh-cost-footer
 ```
 
 ## 正文
 
 ```markdown
-Adds one entry: `data/plugins/qcy-good__turn-cost-footer.yml`.
+Adds one entry: `data/plugins/qcy-good__dsh-cost-footer.yml`.
 
-**What it does** — `turn-cost-footer` shows the real cost of each assistant turn, plus the
+**What it does** — `dsh-cost-footer` shows the real cost of each assistant turn, plus the
 running total for today, at the end of the completed-turn footer in DeepSeek Harness
 (after the clock, matching its type size).
 

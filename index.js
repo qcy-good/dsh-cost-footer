@@ -1,5 +1,5 @@
 /**
- * Host half of turn-cost-footer.
+ * Host half of dsh-cost-footer.
  *
  * Folds the durable `assistant/message` usage of every Turn into a CNY cost with a
  * local, configurable price table, keeps the most recently completed Turn in memory
@@ -15,8 +15,8 @@ import path from 'node:path';
 import { scanSession, sessionFileOf } from './prefill.js';
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
-const STATE_FILE = path.join(DSH_HOME, '.turn-cost-footer.json');
-const ROUTE_PATH = '/turn-cost-footer/turn.json';
+const STATE_FILE = path.join(DSH_HOME, '.dsh-cost-footer.json');
+const ROUTE_PATH = '/dsh-cost-footer/turn.json';
 /**
  * WorkBuddy 自己的只读用量路由。`detail=fast` 只返回本地累计，不查远端账户，适合每秒轮询。
  * 倍率由上游在扣费时算好（`turnCredits` 里已是实际扣掉的积分），本插件不做任何换算。
@@ -655,7 +655,7 @@ function hostProcId() {
    * 进程被当成「换了进程」——上游累加器被误以为归零，基线不恢复、当日已计的那一段
    * 被重复并入 committed，页脚数字跟着乱。
    */
-  const KEY = Symbol.for('dsh.turn-cost-footer.procId');
+  const KEY = Symbol.for('dsh.cost-footer.procId');
   if (typeof process[KEY] === 'string' && process[KEY]) return process[KEY];
   const started = Math.round(Date.now() - process.uptime() * 1000);
   process[KEY] = `${process.pid}-${started}`;
@@ -994,7 +994,7 @@ export function apply(ctx, rawConfig) {
   /** 上次把积分状态写盘的时间，用来限制定时落盘的频率。 */
   let lastCreditsPersist = 0;
   const log = (...args) => {
-    if (cfg.debug) console.log('[turn-cost-footer]', ...args);
+    if (cfg.debug) console.log('[dsh-cost-footer]', ...args);
   };
 
   function isWorkBuddy(provider) {
@@ -2151,4 +2151,4 @@ export function createTurnLedger(options) {
   return { keyOf, setBaseline, getBaseline, bumpTokens, estimate, commit, drop, has, liveOthers };
 }
 
-export default { name: 'turn-cost-footer', apply };
+export default { name: 'dsh-cost-footer', apply };
