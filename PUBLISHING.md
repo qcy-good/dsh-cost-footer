@@ -14,6 +14,7 @@
 | 市场条目 | `data/plugins/qcy-good__dsh-cost-footer.yml`（category `usage`），镜像在 `market/` |
 | 收录 PR | **#12704，2026-11-08 已合并**，条目已在 `awesome-dsh-plugin.com` 上线 |
 | 描述修订 PR | #21522（2026-12-07，只改 zh/en 描述，把「一律按本地价目表折算」改成「WorkBuddy 下显示积分」） |
+| 改名 PR | #22161（2026-12-10，插件改名 `turn-cost-footer` → `dsh-cost-footer`：条目文件与 `url` 改到新仓库名，内容不变，待审） |
 | 版本说明 | GitHub Release 跟随 `package.json` 的 `version`；当前版本见 `package.json`，本文件不复述 |
 | npm | 不发布（可选；不发也能上架，只是不显示下载量） |
 
