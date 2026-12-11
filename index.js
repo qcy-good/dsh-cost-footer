@@ -72,10 +72,11 @@ export const CREDITS_VER = 2;
  *
  * Bump it whenever the set of billed events changes: v2 adds
  * `compaction/summary`; v3 adds the per-day split (`byDay`) for turns that
- * cross midnight. Records from an older version are marked unverified on
- * load so the next row query re-scans the log and raises them to the full amount.
+ * cross midnight; v4 adopts `byDay` on records whose amount already matched the
+ * log (the settled path used to drop it). Records from an older version are
+ * marked unverified on load so the next row query re-scans the log.
  */
-export const COST_VER = 3;
+export const COST_VER = 4;
 
 /**
  * 纯函数：把 `delta`（窗口内本区总共涨了多少积分）按 token 占比分给本轮。
@@ -1592,7 +1593,7 @@ export function apply(ctx, rawConfig) {
           if (known.partial !== false) {
             // 不原地改 known：它可能是 state.last（重启后兜底那一条），改它进不了 history，
             // historySnapshot() 抓不到。统一走 insertRecord 复制一份定型后的记录。
-            const settled = { ...known, partial: false, costVer: COST_VER };
+            const settled = { ...known, partial: false, costVer: COST_VER, byDay: rec.byDay };
             insertRecord(settled);
             if (state.last && state.last.sessionId === sessionId && state.last.turn === turn) {
               state.last = settled;
