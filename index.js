@@ -1471,6 +1471,9 @@ export function apply(ctx, rawConfig) {
           reason: rec.reason === undefined ? null : rec.reason,
           creditsTurn: Number.isFinite(rec.creditsTurn) ? rec.creditsTurn : null,
           creditsVer: num(rec.creditsVer, 0),
+          // Persist the cost-computation version: without it every restart would
+          // mark this record unverified again and re-scan the whole log.
+          costVer: num(rec.costVer, 0),
           // 三态落盘：true/false 定型，null（未核实）也要原样写回，
           // 否则「老记录待核实」这条线索一样在重启后丢失。
           partial: truthOfPartial(rec.partial),
