@@ -823,6 +823,17 @@ await checkZstd('回填：跨午夜的一轮按事件时间拆分到两天（v0.
   close(rec.byDay['2026-12-12'], 4, 1e-9);
 });
 
+check('当日累计：跨午夜记录按 byDay 拆分（v0.2.11）', () => {
+  const at = bj(2026, 12, 12, 10, 0);
+  const rec = {
+    ts: bj(2026, 12, 12, 0, 1), tokens: 1, amount: 0.5,
+    byDay: { '2026-12-11': 0.4, '2026-12-12': 0.1 },
+  };
+  close(dayFromHistory([rec], at), 0.1, 1e-9);
+  const legacy = { ts: bj(2026, 12, 12, 0, 1), tokens: 2, amount: 0.5 };
+  close(dayFromHistory([legacy], at), 0.5, 1e-9);
+});
+
 check('今日：跨午夜轮按 byDay 拆分，老记录退回整轮口径（v0.2.10）', () => {
   const now = bj(2026, 12, 12, 10, 0);
   const rec = {
@@ -936,8 +947,8 @@ check('积分没测到的 WorkBuddy 行仍走积分口径，整项留空而不�
   const text = clientPure.chipText(view);
   assert.ok(!text.includes('¥'), 'WorkBuddy 行不许退回人民币：' + text);
   assert.ok(!text.includes('—'), '没数据就不显示，不写占位符：' + text);
-  assert.ok(!text.includes('本轮'), '本轮没测到就整项不写：' + text);
-  assert.ok(text.includes('9.01'), '今日仍要有真实积分：' + text);
+  assert.ok(!text.includes('本轮 '), '本轮没测到就整项不写：' + text);
+  assert.ok(text.includes('含本轮累计 9.01 积分'), '含本轮累计仍要有真实积分：' + text);
 });
 
 check('viewOf：WorkBuddy 行即使 creditsTurn 为 null 也判 useCredits', () => {
@@ -986,7 +997,7 @@ check('有积分快照的 WorkBuddy 行仍按积分显示', () => {
   assert.ok(!text.includes('¥'), '有积分时不该混入金额：' + text);
 });
 
-check('老行（不是今天）人民币显示「当日」，取该轮所在日累计', () => {
+check('老行（不是今天）人民币显示「含本轮累计」，取该轮所在日累计', () => {
   // 用户 m01390：12月8日 22:14 的行在 12月9日 凌晨显示「今日 0.00」——数字没错，锚点错了。
   const view = {
     turn: 9, amount: 0.75, currency: 'CNY', tokens: 1000, model: 'deepseek-v4.1-flash',
@@ -994,19 +1005,19 @@ check('老行（不是今天）人民币显示「当日」，取该轮所在日�
     sameDay: false, todayUsage: 0, dayUsage: 3.5,
   };
   const text = clientPure.chipText(view);
-  assert.ok(text.includes('当日'), '老行应显示「当日」：' + text);
+  assert.ok(text.includes('含本轮累计'), '老行应显示「含本轮累计」：' + text);
   assert.ok(!text.includes('今日'), '老行不该写「今日」：' + text);
   assert.ok(text.includes('3.50'), '应取该轮所在日累计：' + text);
 });
 
-check('老行（不是今天）积分显示「当日」积分', () => {
+check('老行（不是今天）积分显示「含本轮累计」积分', () => {
   const view = {
     turn: 9, amount: 0.75, currency: 'CNY', tokens: 1000, model: 'deepseek-v4.1-flash',
     provider: 'workbuddy', creditsTurn: 0.75, creditsToday: 0, creditsDay: 12.5,
     useCredits: true, sameDay: false, todayUsage: null,
   };
   const text = clientPure.chipText(view);
-  assert.ok(text.includes('当日') && text.includes('12.50'), '老行积分应显示当天累计：' + text);
+  assert.ok(text.includes('含本轮累计') && text.includes('12.50'), '老行积分应显示当天累计：' + text);
   assert.ok(!text.includes('今日'), '老行不该写「今日」：' + text);
 });
 
@@ -1044,10 +1055,10 @@ check('免费区（上游明确回 0 积分）写「免费」，不写「0.00 �
   const text = clientPure.chipText(view);
   assert.ok(text.includes('免费'), '应明确写「免费」：' + text);
   assert.ok(!text.includes('¥'), '免费行绝不能退回人民币折算：' + text);
-  // 只禁止「本轮 0.00 积分」这种写法（读起来像扣了 0）；「今日 0.00 积分」是要保留的，
-  // 用户得一眼看出今天没花钱（见 chipText 免费分支的注释）。页脚不写 `=`（m01103）。
+  // 只禁止「本轮 0.00 积分」这种写法（读起来像扣了 0）；「含本轮累计 0.00 积分」是要保留的，
+  // 用户得一眼看出到这一轮为止没花钱（见 chipText 免费分支的注释）。页脚不写 `=`（m01103）。
   assert.ok(!/本轮\s*=?\s*0\.00\s*积分/.test(text), '本轮不该写成扣了 0 积分：' + text);
-  assert.ok(/今日\s*=?\s*0\.00\s*积分/.test(text), '免费行要给出今日 0，让用户看到今天没花：' + text);
+  assert.ok(/含本轮累计\s*=?\s*0\.00\s*积分/.test(text), '免费行要给出累计 0，让用户看到到这一轮没花：' + text);
 });
 
 check('免费行的 tooltip 说明这是实测 0 而不是没测到', () => {

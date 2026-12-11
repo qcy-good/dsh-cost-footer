@@ -138,6 +138,12 @@ window.__ModuleLoader__.load({
          */
         free: useCredits && Boolean(record.credits && record.credits.free),
         todayUsage,
+        /** 含本轮累计：该轮所在日 0 点 → 该轮结束（含本轮）。 */
+        cumulative: Number.isFinite(record.cumulative) ? record.cumulative : null,
+        creditsCumulative:
+          useCredits && record.credits && Number.isFinite(record.credits.cumulative)
+            ? record.credits.cumulative
+            : null,
         /**
          * 老行口径：`sameDay=false` 表示这一轮不是今天的。此时不显示「今日」（那是
          * 请求那一刻的今天累计，对昨天/更早的行是误导），改显示「当日」= 该轮所在日
@@ -172,7 +178,7 @@ window.__ModuleLoader__.load({
        * 数字没错，是锚点错了（用户 m01390）。今天的行仍写「今日」。
        */
       const sameDay = view.sameDay !== false;
-      const dayLabel = sameDay ? (zh ? '今日' : 'today') : (zh ? '当日' : 'that day');
+      const cumulativeLabel = zh ? '含本轮累计' : 'incl. this turn';
       // WorkBuddy 轮次：积分是上游按实际扣费给的数，倍率已在其中，本地不做任何换算。
       if (view.useCredits) {
         if (view.free) {
@@ -182,17 +188,21 @@ window.__ModuleLoader__.load({
         } else if (Number.isFinite(view.creditsTurn)) {
           parts.push((zh ? '本轮' : 'this turn') + ' ' + credits(view.creditsTurn));
         }
-        const creditsDayValue = sameDay ? view.creditsToday : view.creditsDay;
-        if (Number.isFinite(creditsDayValue)) {
-          parts.push(dayLabel + ' ' + credits(creditsDayValue));
+        const creditsCumulativeValue = Number.isFinite(view.creditsCumulative)
+          ? view.creditsCumulative
+          : sameDay ? view.creditsToday : view.creditsDay;
+        if (Number.isFinite(creditsCumulativeValue)) {
+          parts.push(cumulativeLabel + ' ' + credits(creditsCumulativeValue));
         }
       } else {
         if (Number.isFinite(view.amount)) {
           parts.push((zh ? '本轮' : 'this turn') + ' ' + money(view.amount, view.currency));
         }
-        const usageValue = sameDay ? view.todayUsage : view.dayUsage;
+        const usageValue = Number.isFinite(view.cumulative)
+          ? view.cumulative
+          : sameDay ? view.todayUsage : view.dayUsage;
         if (Number.isFinite(usageValue)) {
-          parts.push(dayLabel + ' ' + money(usageValue, view.currency));
+          parts.push(cumulativeLabel + ' ' + money(usageValue, view.currency));
         }
       }
       let text = parts.length > 0 ? '· ' + parts.join(' · ') : '';
@@ -234,8 +244,8 @@ window.__ModuleLoader__.load({
                 ? '积分为 WorkBuddy 实际扣费；本轮差值这一拍没测到（上游计价晚一拍或插件中途挂载），故显示「—」'
                 : 'credits are WorkBuddy actual charges; this turn’s delta was not measured (upstream pricing lag or mid-turn mount), hence the dash'
               : isZh()
-                ? '积分为 WorkBuddy 实际扣费；本轮为轮次内差值，今日为北京时间自然日累计（含子代理），历史行显示该轮所在日截至该轮的「当日」累计'
-                : 'credits are WorkBuddy actual charges; turn = in-turn delta, today = Beijing calendar day (subagents included); past rows show "that day" cumulative up to that turn',
+                ? '积分为 WorkBuddy 实际扣费；本轮为轮次内差值，「含本轮累计」为该轮所在日从 0 点到该轮的累计（含本轮）；今日合计见本提示末项（含进行中轮）'
+                : 'credits are WorkBuddy actual charges; this turn = in-turn delta, "incl. this turn" = that Beijing day from 00:00 through this turn; today’s total appears at the end (live turn included)',
         );
       } else if (view.providerIsWorkBuddy) {
         // 积分快照只活在 Host 进程内存里（freezeCredits 实测差值），会话日志只有 token
@@ -245,6 +255,22 @@ window.__ModuleLoader__.load({
           isZh()
             ? 'WorkBuddy 轮次，但这一轮没有积分快照（只在结束当时可测），改按 token 折算金额'
             : 'WorkBuddy turn without a credits snapshot (only measurable at settle time); shown as a token-based estimate',
+        );
+      }
+      // 页脚只放「本轮 + 含本轮累计」；今天总共多少放悬浮提示（用户要求）。
+      if (view.useCredits) {
+        if (Number.isFinite(view.creditsToday)) {
+          parts.push(
+            isZh()
+              ? '今日积分合计 ' + credits(view.creditsToday)
+              : 'today credits ' + credits(view.creditsToday),
+          );
+        }
+      } else if (Number.isFinite(view.todayUsage)) {
+        parts.push(
+          isZh()
+            ? '今日合计 ' + money(view.todayUsage, view.currency)
+            : 'today total ' + money(view.todayUsage, view.currency),
         );
       }
       return parts.join(' · ');
@@ -410,6 +436,7 @@ window.__ModuleLoader__.load({
              */
             sameDay: data.sameDay !== false,
             dayUsage: typeof data.dayUsage === 'number' ? data.dayUsage : null,
+            cumulative: typeof data.cumulative === 'number' ? data.cumulative : null,
             credits: data.credits && typeof data.credits === 'object' ? data.credits : null,
           }
         : null;

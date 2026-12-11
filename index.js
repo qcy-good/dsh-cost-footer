@@ -483,7 +483,12 @@ export function dayFromHistory(records, at, provider) {
     const key = `${rec.ts}|${rec.tokens}|${rec.amount}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    sum += rec.amount;
+    // 逐日拆分优先：跨午夜的一轮只把落在这一天的部分算进来。
+    if (rec.byDay && typeof rec.byDay === 'object' && Number.isFinite(rec.byDay[day])) {
+      sum += rec.byDay[day];
+    } else if (beijingParts(rec.ts).day === day) {
+      sum += rec.amount;
+    }
   }
   return sum;
 }
@@ -1877,7 +1882,30 @@ export function apply(ctx, rawConfig) {
     // 只按「这一行自己的」记录回答：指定了 session/turn 却查不到时如实返回空，
     // 绝不退回全局最后一轮——那正是把别的会话、别的模型的数字贴到这一行的原因。
     const scoped = sessionId !== '' || turn !== null;
-    const record = scoped ? recordFor(sessionId, turn) : state.last;
+    let record = scoped ? recordFor(sessionId, turn) : state.last;
+    /**
+     * A turn that is still running has no persisted record yet. Synthesize one
+     * from the live aggregate so the footer's row can show "含本轮累计" in real
+     * time (the user asked for a live per-turn cumulative).
+     */
+    const live = sessionId ? aggs.get(sessionId) : null;
+    if (!record && live && live.turn === turn) {
+      record = {
+        sessionId,
+        turn,
+        amount: live.amount,
+        tokens: live.tokens,
+        model: live.model,
+        provider: live.provider,
+        ts: Date.now(),
+        reason: null,
+        byDay: live.byDay,
+        creditsTurn: null,
+        creditsVer: CREDITS_VER,
+        costVer: COST_VER,
+        partial: false,
+      };
+    }
     // 这一行需要回填的两种情况：
     //  1. 本机完全没有记录（插件挂载前的轮次、或重启/升级后）→ 补缺；
     //  2. 有记录但 `partial` 不是 false（true=已确认残段，null=老记录未核实）→ 抬/核成全量。
@@ -1907,7 +1935,14 @@ export function apply(ctx, rawConfig) {
      * （踩过：查一个还没定格的轮次，`today` 返回 517.16，那是 cn 区的 committed）。
      * 宁可这一项空着，也不能拿另一个区的钱冒充这一行的今日。
      */
-    const today = cfg.showToday && record ? currentTodayAmount(provider) : null;
+    const now = Date.now();
+    const dayNow = beijingParts(now).day;
+    const liveToday =
+      live && live.provider === provider && live.byDay && Number.isFinite(live.byDay[dayNow])
+        ? live.byDay[dayNow]
+        : 0;
+    // 今日合计 = 已结束轮次 + 进行中轮（用户要求实时；显示在悬浮提示里）。
+    const today = cfg.showToday && record ? currentTodayAmount(provider) + liveToday : null;
     /**
      * 这一行是不是「今天」的轮次。不是的话，客户端把标签换成「当日」，数值换成
      * 该轮所在日**截至该轮结束**的累计（见 dayFromHistory 注释）。
@@ -1924,6 +1959,25 @@ export function apply(ctx, rawConfig) {
         : null;
     const creditsDay =
       cfg.showToday && record && Number.isFinite(record.ts) && !sameDay
+        ? creditsDayFromHistory(allRecords(), record.ts, provider)
+        : null;
+    /**
+     * 含本轮累计：该轮所在日 0 点 → 该轮结束（含本轮）的合计。
+     *
+     * 进行中的轮取实时值（已结束轮次 + 本轮已花），因为用户要的正是
+     * 「到这一轮为止花了多少」，而不是「今天现在花了多少」。
+     */
+    const byDayOfRecord = record && Number.isFinite(record.ts) ? beijingParts(record.ts).day : null;
+    const cumulative =
+      cfg.showToday && record && Number.isFinite(record.ts)
+        ? dayFromHistory(allRecords(), record.ts, provider) +
+          (live && live.turn === turn && live.provider === provider && live.byDay
+            && Number.isFinite(live.byDay[byDayOfRecord])
+            ? live.byDay[byDayOfRecord]
+            : 0)
+        : null;
+    const creditsCumulative =
+      cfg.showToday && record && Number.isFinite(record.ts)
         ? creditsDayFromHistory(allRecords(), record.ts, provider)
         : null;
     // 只有 WorkBuddy 的轮次才用积分显示；其他 provider 仍按本地价格表算人民币。
@@ -1976,8 +2030,12 @@ export function apply(ctx, rawConfig) {
       todayUsage: cfg.showToday ? today : null,
       /** 老行的「当日」：该轮所在日、截至该轮的累计；今天的行为 null（客户端不读）。 */
       dayUsage: cfg.showToday && !sameDay ? dayUsage : null,
-      /** 这一行是不是今天的轮次：客户端据此决定「今日」还是「当日」。 */
+      /** 这一行是不是今天的轮次：老客户端据此决定「今日」还是「当日」。 */
       sameDay,
+      /** 含本轮累计：该轮所在日 0 点 → 该轮结束（含本轮）的金额，进行中轮实时。 */
+      cumulative,
+      /** 含本轮累计的积分版（WorkBuddy 行用）。 */
+      creditsCumulative,
       credits: {
         available: useCredits,
         // 本轮 = turn/start 基线到 turn/end 累计的差，只属于这一行自己的记录。
@@ -1990,6 +2048,8 @@ export function apply(ctx, rawConfig) {
         today: cfg.showToday && record ? currentTodayCredits(provider) : null,
         /** 老行的「当日」积分；今天的行为 null（客户端不读）。 */
         dayUsage: cfg.showToday && !sameDay ? creditsDay : null,
+        /** 含本轮累计的积分（与顶层 creditsCumulative 同值，放在这里方便客户端取）。 */
+        cumulative: useCredits ? creditsCumulative : null,
         last: useCredits && Number.isFinite(slotOfRow.last) ? slotOfRow.last : null,
         error: slotOfRow.error,
         /** 这一行所属的区（cn / global），排查时一眼能看出它读的是哪一份累计。 */
