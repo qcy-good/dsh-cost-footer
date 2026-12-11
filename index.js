@@ -71,10 +71,11 @@ export const CREDITS_VER = 2;
  * Version of the per-turn cost computation persisted with each history record.
  *
  * Bump it whenever the set of billed events changes: v2 adds
- * `compaction/summary`. Records from an older version are marked unverified on
+ * `compaction/summary`; v3 adds the per-day split (`byDay`) for turns that
+ * cross midnight. Records from an older version are marked unverified on
  * load so the next row query re-scans the log and raises them to the full amount.
  */
-export const COST_VER = 2;
+export const COST_VER = 3;
 
 /**
  * 纯函数：把 `delta`（窗口内本区总共涨了多少积分）按 token 占比分给本轮。
