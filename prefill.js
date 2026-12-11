@@ -122,6 +122,8 @@ async function eachText(buf, onText) {
  */
 export async function scanSession(file, costOf) {
   const records = new Map();
+  /** compactionId -> turn, paired from `compaction/start` (the summary has no turn). */
+  const compactionTurns = new Map();
   const started = new Set();
   const ended = new Set();
   let subagent = false;
@@ -133,6 +135,8 @@ export async function scanSession(file, costOf) {
     // 先做廉价的子串预筛：整行 JSON.parse 是最贵的部分。
     if (
       !line.includes('"assistant/message"') &&
+      !line.includes('"compaction/start"') &&
+      !line.includes('"compaction/summary"') &&
       !line.includes('"turn/start"') &&
       !line.includes('"turn/end"') &&
       !line.includes('"origin":"subagent"') &&
@@ -167,30 +171,60 @@ export async function scanSession(file, costOf) {
       if (Number.isSafeInteger(turn)) ended.add(turn);
       return;
     }
-    if (type !== 'assistant/message') return;
-    const turn = Number(data.turn);
-    if (!Number.isSafeInteger(turn)) return;
-    const usage = data.usage;
-    if (!usage || typeof usage !== 'object') return;
-    const source = (data.message && data.message.source) || {};
-    const model = source.model || null;
-    const provider = source.provider || null;
-    const ts = Number.isFinite(event.time) ? event.time : Date.now();
-    const amount = costOf(usage, model, ts);
-    if (!Number.isFinite(amount)) return;
-    const tokens =
-      (Number(usage.inputTokens) || 0) +
-      (Number(usage.cacheReadTokens) || 0) +
-      (Number(usage.outputTokens) || 0);
-    const prev = records.get(turn);
-    if (!prev) {
-      records.set(turn, { amount, tokens, model, provider, ts, firstTs: ts });
-    } else {
-      prev.amount += amount;
-      prev.tokens += tokens;
-      prev.ts = ts; // 取本轮最后一条的时间，与实时口径的 agg.ts 一致
-      if (model) prev.model = model;
-      if (provider) prev.provider = provider;
+    /**
+     * Fold one usage-bearing event into its turn's record.
+     *
+     * Both `assistant/message` and `compaction/summary` carry their own usage and
+     * are billed separately: the summarizer is a real LLM call whose prompt does
+     * not share the conversation prefix, so it lands at full input price. Only
+     * counting `assistant/message` under-reports every compacted turn.
+     */
+    const foldUsage = (turn, usage, model, provider, ts) => {
+      if (!usage || typeof usage !== 'object') return;
+      const amount = costOf(usage, model, ts);
+      if (!Number.isFinite(amount)) return;
+      const tokens =
+        (Number(usage.inputTokens) || 0) +
+        (Number(usage.cacheReadTokens) || 0) +
+        (Number(usage.outputTokens) || 0);
+      const prev = records.get(turn);
+      if (!prev) {
+        records.set(turn, { amount, tokens, model, provider, ts, firstTs: ts });
+      } else {
+        prev.amount += amount;
+        prev.tokens += tokens;
+        prev.ts = ts; // 取本轮最后一条的时间，与实时口径的 agg.ts 一致
+        if (model) prev.model = model;
+        if (provider) prev.provider = provider;
+      }
+    };
+
+    if (type === 'assistant/message') {
+      const turn = Number(data.turn);
+      if (!Number.isSafeInteger(turn)) return;
+      const source = (data.message && data.message.source) || {};
+      const ts = Number.isFinite(event.time) ? event.time : Date.now();
+      foldUsage(turn, data.usage, source.model || null, source.provider || null, ts);
+      return;
+    }
+    if (type === 'compaction/start') {
+      const id = data.compactionId;
+      const turn = Number(data.turn);
+      if (typeof id === 'string' && Number.isSafeInteger(turn)) compactionTurns.set(id, turn);
+      return;
+    }
+    if (type === 'compaction/summary') {
+      let turn = Number(data.turn);
+      if (!Number.isSafeInteger(turn)) {
+        const id = data.compactionId;
+        const mapped = typeof id === 'string' ? compactionTurns.get(id) : undefined;
+        if (Number.isSafeInteger(mapped)) turn = mapped;
+        else if (Number.isSafeInteger(lastTurn)) turn = lastTurn;
+        else return;
+      }
+      const ts = Number.isFinite(event.time) ? event.time : Date.now();
+      foldUsage(turn, data.usage, data.model || null, data.provider || null, ts);
+      return;
     }
   };
 

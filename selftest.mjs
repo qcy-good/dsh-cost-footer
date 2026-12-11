@@ -736,6 +736,32 @@ const evMsg = (turn, out, time, model = 'deepseek-v4-flash') => ({
   },
 });
 const evNoise = (i) => ({ type: 'tool/result', data: { i } });
+/**
+ * Real log shape: `compaction/summary` has NO turn field — it is paired with
+ * `compaction/start` by compactionId, and that start event carries the turn.
+ */
+const evCompactionStart = (turn, id, time = 0) => ({
+  type: 'compaction/start',
+  time,
+  data: { compactionId: id, turn },
+});
+const evSummary = (id, input, out, time, model = 'deepseek-v4-flash') => ({
+  type: 'compaction/summary',
+  time,
+  data: {
+    compactionId: id,
+    model,
+    provider: 'deepseek',
+    maxTokens: 65536,
+    usage: {
+      inputTokens: input,
+      outputTokens: out,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: input + out,
+    },
+  },
+});
 
 await checkZstd('多帧 + 行跨帧 都能拼出完整轮次', async () => {
   const sid = 'session-crossframe';
@@ -751,6 +777,24 @@ await checkZstd('多帧 + 行跨帧 都能拼出完整轮次', async () => {
   assert.equal(rec.ended, true);
   assert.equal(rec.tokens, 2_000_000);
   close(rec.amount, 8, 1e-9); // 2M output tok * 4 CNY/M
+});
+
+await checkZstd('回填：压缩摘要调用的用量按 compactionId 归到该轮（v0.2.10）', async () => {
+  const sid = 'session-compaction';
+  const t = bj(2026, 12, 8, 13, 0); // 13 点：谷价
+  const file = writeLog(tmpRoot, sid, [
+    { type: 'session', version: 4, id: sid },
+    evStart(1),
+    evMsg(1, 1_000_000, t),
+    evCompactionStart(1, 'c1', t),
+    evSummary('c1', 551_757, 3_919, t + 1000),
+    evEnd(1),
+  ]);
+  const scan = await scanSession(file, costOf0);
+  const rec = scan.records.get(1);
+  // 1M 输出 @4 + 摘要输入 551,757 @1 + 摘要输出 3,919 @4
+  close(rec.amount, 4 + 0.551757 + (3_919 / 1e6) * 4, 1e-6);
+  assert.equal(rec.tokens, 1_000_000 + 551_757 + 3_919);
 });
 
 await checkZstd('回填只认「已结束」的轮次（正在跑的不定格）', async () => {

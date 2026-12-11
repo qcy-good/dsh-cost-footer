@@ -1,5 +1,12 @@
 # dsh-cost-footer 变更记录
 
+## v0.2.10（2026-12-12）
+
+- **修复：压缩摘要调用的花费被漏算**。插件只折叠 `assistant/message` 的 usage；DSH 的 `compaction/summary` 是另一次真实计费的 LLM 调用（摘要提示词与对话前缀不同，输入几乎全按未命中计费），此前没有计入。实测 turn 37：页脚显示约 ¥0.34，含摘要调用实际约 ¥0.91。
+- 实时聚合与回填扫描（`prefill.js`）都改为识别 `compaction/summary`，按事件里的 `turn` / `model` / `provider` 归到该轮；回填时也补上，升级后历史轮次不再少算。
+- `selftest.mjs` 142 → 143 条：新增「压缩摘要调用的用量计入该轮」。
+- 说明：`dsh-whale-widget` 同样只听 `assistant/message`，它的「每轮消耗」有相同漏算；那是第三方插件，本版没有改它。
+
 ## v0.2.9（2026-12-10）
 
 Rename to dsh-cost-footer: the folder, package name, plugin id, route (/dsh-cost-footer/turn.json), state file (.dsh-cost-footer.json) and market entry are renamed together, so the name matches the marketplace convention of dsh + two words. No calculation, pricing or display logic changed.

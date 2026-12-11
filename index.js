@@ -868,6 +868,14 @@ export function apply(ctx, rawConfig) {
   /** sessionId -> in-progress Turn aggregate */
   const aggs = new Map();
   /**
+   * compactionId -> turn for the compaction currently in flight.
+   *
+   * `compaction/summary` carries no turn of its own; it is paired with the
+   * preceding `compaction/start`, which does. Without the pairing the summarizer
+   * call cannot be attributed (and was dropped entirely before v0.2.10).
+   */
+  const compactionTurns = new Map();
+  /**
    * 见过 `turn/start` 的轮次（key = `${sessionId}#${turn}`）。
    *
    * 用它把「全程都在场，记的是全量」与「中途才挂载，记的是残段」分开：
@@ -1714,22 +1722,24 @@ export function apply(ctx, rawConfig) {
       if (!isSubagent(session, sid)) void rebaseCredits(sid, startTurn);
       return;
     }
-    if (type === 'assistant/message') {
-      const usage = data.usage;
+    /**
+     * Fold one usage-bearing event into this turn's aggregate.
+     *
+     * `assistant/message` is the conversation's own usage; `compaction/summary`
+     * is the summarizer LLM call that replaces part of the history. The latter
+     * is billed as a separate request (its prompt does not share the conversation
+     * prefix, so it usually lands at full input price) and must be counted too,
+     * otherwise every compacted turn is under-reported.
+     */
+    const foldUsage = (turn, usage, model, provider, ts) => {
       if (!usage || typeof usage !== 'object') return;
-      const turn = num(data.turn, null);
-      if (turn === null) return;
-      const source = (data.message && data.message.source) || {};
-      const model = source.model || null;
-      const provider = source.provider || null;
-      const ts = num(event.time, Date.now());
       const amount = costOf(usage, model, cfg, ts);
       if (amount === null) return;
       const tokens =
         num(usage.inputTokens, 0) + num(usage.cacheReadTokens, 0) + num(usage.outputTokens, 0);
       /**
        * 插件可能在轮次**中途**挂载（重挂载插件、重启后接着跑），那样就收不到 turn/start，
-       * 差值也就没有基线。这里用「本轮第一条 assistant/message」补记一次：
+       * 差值也就没有基线。这里用「本轮第一条 usage 事件」补记一次：
        * 它是插件能观测到的该轮最早时刻，从此刻起的消耗仍然能如实算出来
        * （只少了挂载前那几步，比整轮显示「—」好得多）。
        *
@@ -1737,7 +1747,6 @@ export function apply(ctx, rawConfig) {
        * 按轮次存基线后「补过没有」可以直接问 `baselineCovers`，不再需要 `fallbackRebased` 集合。
        */
       if (!isSubagent(session, sid)) {
-        const key = sid + '#' + turn;
         if (!baselineCovers(sid, turn)) void rebaseCredits(sid, turn);
       }
       let agg = aggs.get(sid);
@@ -1759,6 +1768,34 @@ export function apply(ctx, rawConfig) {
        */
       if (!isSubagent(session, sid)) {
         ledger.bumpTokens(regionOfProvider(agg.provider), sid + '#' + turn, agg.tokens);
+      }
+    };
+    if (type === 'compaction/start') {
+      const id = data.compactionId;
+      const turn = num(data.turn, null);
+      if (typeof id === 'string' && turn !== null) compactionTurns.set(id, turn);
+      return;
+    }
+    if (type === 'assistant/message' || type === 'compaction/summary') {
+      let turn = num(data.turn, null);
+      if (type === 'compaction/summary' && turn === null) {
+        // The summary event has no turn; pair it with compaction/start by id.
+        const id = data.compactionId;
+        const mapped = typeof id === 'string' ? compactionTurns.get(id) : null;
+        turn = num(mapped, null);
+        if (turn !== null && typeof id === 'string') compactionTurns.delete(id);
+        if (turn === null) {
+          const agg = aggs.get(sid);
+          turn = agg ? agg.turn : null;
+        }
+      }
+      if (turn === null) return;
+      const ts = num(event.time, Date.now());
+      if (type === 'assistant/message') {
+        const source = (data.message && data.message.source) || {};
+        foldUsage(turn, data.usage, source.model || null, source.provider || null, ts);
+      } else {
+        foldUsage(turn, data.usage, data.model || null, data.provider || null, ts);
       }
       return;
     }
