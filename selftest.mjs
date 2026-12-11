@@ -806,6 +806,34 @@ await checkZstd('回填：压缩摘要调用的用量按 compactionId 归到该�
   assert.equal(rec.tokens, 1_000_000 + 551_757 + 3_919);
 });
 
+await checkZstd('回填：跨午夜的一轮按事件时间拆分到两天（v0.2.10）', async () => {
+  const sid = 'session-midnight';
+  const d1 = bj(2026, 12, 11, 23, 59);
+  const d2 = bj(2026, 12, 12, 0, 1);
+  const file = writeLog(tmpRoot, sid, [
+    { type: 'session', version: 4, id: sid },
+    evStart(1),
+    evMsg(1, 1_000_000, d1),
+    evMsg(1, 1_000_000, d2),
+    evEnd(1),
+  ]);
+  const scan = await scanSession(file, costOf0);
+  const rec = scan.records.get(1);
+  close(rec.byDay['2026-12-11'], 4, 1e-9);
+  close(rec.byDay['2026-12-12'], 4, 1e-9);
+});
+
+check('今日：跨午夜轮按 byDay 拆分，老记录退回整轮口径（v0.2.10）', () => {
+  const now = bj(2026, 12, 12, 10, 0);
+  const rec = {
+    ts: bj(2026, 12, 12, 0, 1), tokens: 1, amount: 0.5,
+    byDay: { '2026-12-11': 0.4, '2026-12-12': 0.1 },
+  };
+  close(todayFromHistory([rec], now), 0.1, 1e-9);
+  const legacy = { ts: bj(2026, 12, 12, 0, 1), tokens: 2, amount: 0.5 };
+  close(todayFromHistory([legacy], now), 0.5, 1e-9);
+});
+
 await checkZstd('回填只认「已结束」的轮次（正在跑的不定格）', async () => {
   const sid = 'session-running';
   const t = bj(2026, 12, 8, 13, 0);

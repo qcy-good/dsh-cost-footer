@@ -187,13 +187,17 @@ export async function scanSession(file, costOf) {
         (Number(usage.inputTokens) || 0) +
         (Number(usage.cacheReadTokens) || 0) +
         (Number(usage.outputTokens) || 0);
+      // Beijing day of this event: a turn that crosses midnight must be split,
+      // otherwise the whole turn lands on the day it happened to end.
+      const day = new Date(Number(ts) + 8 * 3600 * 1000).toISOString().slice(0, 10);
       const prev = records.get(turn);
       if (!prev) {
-        records.set(turn, { amount, tokens, model, provider, ts, firstTs: ts });
+        records.set(turn, { amount, tokens, model, provider, ts, firstTs: ts, byDay: { [day]: amount } });
       } else {
         prev.amount += amount;
         prev.tokens += tokens;
         prev.ts = ts; // 取本轮最后一条的时间，与实时口径的 agg.ts 一致
+        prev.byDay[day] = (prev.byDay[day] || 0) + amount;
         if (model) prev.model = model;
         if (provider) prev.provider = provider;
       }

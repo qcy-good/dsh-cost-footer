@@ -176,6 +176,12 @@ export function historyRecordOf(rec) {
   if (!str(rec.sessionId, '') || !Number.isFinite(num(rec.turn, null))) return null;
   if (!Number.isFinite(rec.amount)) return null;
   const creditsVer = num(rec.creditsVer, 0);
+  const byDay = {};
+  if (rec.byDay && typeof rec.byDay === 'object') {
+    for (const [d, v] of Object.entries(rec.byDay)) {
+      if (/^\d{4}-\d{2}-\d{2}$/.test(d) && Number.isFinite(v) && v >= 0) byDay[d] = v;
+    }
+  }
   return {
     sessionId: str(rec.sessionId, ''),
     turn: num(rec.turn, null),
@@ -188,6 +194,8 @@ export function historyRecordOf(rec) {
     creditsTurn: creditsVer >= CREDITS_VER ? num(rec.creditsTurn, null) : null,
     creditsVer,
     costVer: num(rec.costVer, 0),
+    // 逐日拆分（跨午夜的一轮），老记录为空对象，走旧的整轮归日口径。
+    byDay,
     // 残段标记也要落盘（三态见上）：重启后若只剩这条残段，仍要能被回填抬成全量。
     partial: truthOfPartial(rec.partial),
   };
@@ -217,6 +225,8 @@ export function raisedRecordOf(known, rec) {
     creditsTurn: null,
     creditsVer: CREDITS_VER,
     costVer: COST_VER,
+    // 日志扫描按事件时间拆好的逐日金额；抬残段时一并换上。
+    byDay: rec.byDay,
     // 抬过之后金额就是该轮日志的全量（只抬 ended 的轮次），不再是残段。
     partial: false,
   };
@@ -393,14 +403,19 @@ export function todayFromHistory(records, now, provider) {
     if (!rec || !Number.isFinite(rec.amount)) continue;
     // 没有 ts 的记录无法归日，宁可不算也不猜成「今天」。
     if (!Number.isFinite(rec.ts)) continue;
-    if (beijingParts(rec.ts).day !== day) continue;
     // 按渠道分开算：原生 DeepSeek 的一行不该顶着 WorkBuddy 的钱。
     // 不传 provider 时保持旧的全渠道合计（诊断/自检用）。
     if (provider !== undefined && provider !== null && rec.provider !== provider) continue;
     const key = `${rec.ts}|${rec.tokens}|${rec.amount}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    sum += rec.amount;
+    // 优先用逐日拆分：一轮跨午夜时，只有落在当天的那部分才算今天。
+    // 老记录没有 byDay，退回「整轮记在定格日」的旧口径。
+    if (rec.byDay && typeof rec.byDay === 'object' && Number.isFinite(rec.byDay[day])) {
+      sum += rec.byDay[day];
+    } else if (beijingParts(rec.ts).day === day) {
+      sum += rec.amount;
+    }
   }
   return sum;
 }
@@ -1474,6 +1489,7 @@ export function apply(ctx, rawConfig) {
           // Persist the cost-computation version: without it every restart would
           // mark this record unverified again and re-scan the whole log.
           costVer: num(rec.costVer, 0),
+          byDay: rec.byDay && typeof rec.byDay === 'object' ? rec.byDay : {},
           // 三态落盘：true/false 定型，null（未核实）也要原样写回，
           // 否则「老记录待核实」这条线索一样在重启后丢失。
           partial: truthOfPartial(rec.partial),
@@ -1606,6 +1622,8 @@ export function apply(ctx, rawConfig) {
         provider: rec.provider,
         ts: rec.ts,
         reason: null,
+        // 日志扫描已按事件时间拆好日；老日志同样有逐条 time。
+        byDay: rec.byDay,
         // 日志里没有积分读数，如实留空；不编 0，也不冒充实测值。
         creditsTurn: null,
         creditsVer: CREDITS_VER,
@@ -1695,6 +1713,8 @@ export function apply(ctx, rawConfig) {
       provider: agg.provider,
       ts: agg.ts,
       reason: (reason && reason.kind) || null,
+      // Per-day split so "today" does not inherit a midnight-crossing turn whole.
+      byDay: agg.byDay,
       // 积分「本轮」只在主会话定格时才有值；子代理并入所属主轮，所以这里留空。
       creditsTurn: null,
       // 版本标记：带它才说明 creditsTurn 是「本进程内实测」，可以跨重启保留。
@@ -1774,10 +1794,14 @@ export function apply(ctx, rawConfig) {
       }
       let agg = aggs.get(sid);
       if (!agg || agg.turn !== turn) {
-        agg = { turn, amount: 0, tokens: 0, model, provider, ts };
+        agg = { turn, amount: 0, tokens: 0, model, provider, ts, byDay: {} };
         aggs.set(sid, agg);
       }
       agg.amount += amount;
+      // Split by the event's own day: a turn that crosses midnight is billed on
+      // both days, so the footer's "today" must not move the whole turn.
+      const dayKey = beijingParts(ts).day;
+      agg.byDay[dayKey] = (agg.byDay[dayKey] || 0) + amount;
       agg.tokens += tokens;
       agg.ts = ts;
       if (model) agg.model = model;
