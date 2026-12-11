@@ -223,3 +223,7 @@ node selftest.mjs
 ## 卸载
 
 在插件管理器里停用该行，或直接移除本包。它不会改动应用里的任何其他文件。
+
+## 许可
+
+MIT，见 [LICENSE](LICENSE)。
