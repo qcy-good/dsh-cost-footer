@@ -18,6 +18,7 @@ import vm from 'node:vm';
 import {
   DEFAULT_CONFIG,
   CREDITS_VER,
+  COST_VER,
   normalizeConfig,
   priceFor,
   beijingParts,
@@ -618,6 +619,14 @@ check('缺 session / turn / 金额 的记录整条丢', () => {
 check('一条记录里金额为 0 也保留（真实存在的免费轮）', () => {
   const rec = historyRecordOf({ sessionId: 's', turn: 3, amount: 0 });
   assert.equal(rec.amount, 0);
+});
+check('记录版本：老 costVer 读回为 0，抬残段后标记为当前版本（v0.2.10）', () => {
+  const legacy = historyRecordOf({ sessionId: 's', turn: 5, amount: 0.4, tokens: 100 });
+  assert.equal(legacy.costVer, 0);
+  const raised = raisedRecordOf(legacy, { amount: 0.97, tokens: 200, ts: 1 });
+  assert.equal(raised.costVer, COST_VER);
+  assert.equal(raised.amount, 0.97);
+  assert.equal(raised.partial, false);
 });
 
 console.log('[7b] 回填抬残段（raisedRecordOf）');

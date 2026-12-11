@@ -67,6 +67,14 @@ const HISTORY_SESSIONS = 40;
  * 换进程不会让它失效——所以升级后继续保留，不再清空。
  */
 export const CREDITS_VER = 2;
+/**
+ * Version of the per-turn cost computation persisted with each history record.
+ *
+ * Bump it whenever the set of billed events changes: v2 adds
+ * `compaction/summary`. Records from an older version are marked unverified on
+ * load so the next row query re-scans the log and raises them to the full amount.
+ */
+export const COST_VER = 2;
 
 /**
  * 纯函数：把 `delta`（窗口内本区总共涨了多少积分）按 token 占比分给本轮。
@@ -179,6 +187,7 @@ export function historyRecordOf(rec) {
     reason: str(rec.reason, null),
     creditsTurn: creditsVer >= CREDITS_VER ? num(rec.creditsTurn, null) : null,
     creditsVer,
+    costVer: num(rec.costVer, 0),
     // 残段标记也要落盘（三态见上）：重启后若只剩这条残段，仍要能被回填抬成全量。
     partial: truthOfPartial(rec.partial),
   };
@@ -207,6 +216,7 @@ export function raisedRecordOf(known, rec) {
     ts: num(rec.ts, known.ts),
     creditsTurn: null,
     creditsVer: CREDITS_VER,
+    costVer: COST_VER,
     // 抬过之后金额就是该轮日志的全量（只抬 ended 的轮次），不再是残段。
     partial: false,
   };
@@ -793,6 +803,9 @@ function loadState() {
           // 靠这个标记才能继续触发出「抬成全量」。
           partial: truthOfPartial(raw.last.partial),
         };
+        // Records written by an older cost computation may under-report a
+        // compacted turn; mark them unverified so the next row query re-scans.
+        if (num(raw.last.costVer, 0) !== COST_VER) state.last.partial = null;
       }
       state.todayDay = str(raw.todayDay, '');
       state.todayAmount = num(raw.todayAmount, 0);
@@ -800,7 +813,12 @@ function loadState() {
       if (Array.isArray(raw.history)) {
         for (const rec of raw.history) {
           const parsed = historyRecordOf(rec);
-          if (parsed) state.history.push(parsed);
+          if (parsed) {
+            // Same migration for persisted history: an old costVer means the
+            // amount may predate compaction accounting, so let backfill raise it.
+            if (parsed.costVer !== COST_VER) parsed.partial = null;
+            state.history.push(parsed);
+          }
         }
       }
       if (raw.credits && typeof raw.credits === 'object') {
@@ -1554,7 +1572,7 @@ export function apply(ctx, rawConfig) {
           if (known.partial !== false) {
             // 不原地改 known：它可能是 state.last（重启后兜底那一条），改它进不了 history，
             // historySnapshot() 抓不到。统一走 insertRecord 复制一份定型后的记录。
-            const settled = { ...known, partial: false };
+            const settled = { ...known, partial: false, costVer: COST_VER };
             insertRecord(settled);
             if (state.last && state.last.sessionId === sessionId && state.last.turn === turn) {
               state.last = settled;
@@ -1588,6 +1606,7 @@ export function apply(ctx, rawConfig) {
         // 日志里没有积分读数，如实留空；不编 0，也不冒充实测值。
         creditsTurn: null,
         creditsVer: CREDITS_VER,
+        costVer: COST_VER,
         // 这轮金额来自日志全量（只补 ended 的），不是残段，别再三番五次去抬它。
         partial: false,
       };
@@ -1677,6 +1696,7 @@ export function apply(ctx, rawConfig) {
       creditsTurn: null,
       // 版本标记：带它才说明 creditsTurn 是「本进程内实测」，可以跨重启保留。
       creditsVer: CREDITS_VER,
+      costVer: COST_VER,
       partial,
     };
     rememberRecord(record);
