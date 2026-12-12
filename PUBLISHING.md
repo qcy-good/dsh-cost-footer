@@ -27,7 +27,7 @@
 | 文件 | 作用 |
 |---|---|
 | `market/qcy-good__dsh-cost-footer.yml` | 上游条目副本（与上游一致，不带注释） |
-| `market/PR-body.md` | PR 正文草稿 |
+| `../docs/market/dsh-cost-footer.md` | PR 正文草稿（容器统一存放） |
 | `screenshots.json` | 市场详情页截图声明（1–8 张，仓库内相对路径） |
 | `icon.svg` | 插件列表图标（市场 tile 另用 `icon:` 字段，需 GitHub 托管的位图） |
 | `assets/footer.png` | 市场详情页截图 |
